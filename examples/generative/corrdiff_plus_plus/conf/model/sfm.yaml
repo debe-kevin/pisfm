@@ -17,14 +17,18 @@
 name: sfm
 # Name of the model
 
-encoder_type: 1x1conv
+encoder_type: songunet_s #songunet_s #1x1conv
 # Different encoder types for SFM: 1x1conv, songunet_s, songunet_xs, songunet_2xs, songunet_3xs
+dropout: 0.13
+songunet_checkpoint_level: 0
+# Need dropout and checkpoint_level for UNet only
+
 encoder_loss_type: l2
 # Regularizer for the SFM model [null, l2, l1]
-encoder_loss_weight: 0.25
+encoder_loss_weight: 0.25 #0.25 # 0 for 1x1conv and 0.25 for UNet
 # Regularizer weight for the SFM model [null, float]
 
-sigma_min: [0.002, 0.002, 0.002, 0.002] # for sampling
+sigma_min: [0.002, 0.002, 0.002, 0.002, 0.002, 0.002] # for sampling
 # Minimum value of the noise sigma
 
 model_args:
@@ -32,10 +36,10 @@ model_args:
   # Dropout probability
   # Maximum value of the noise sigma
   sigma_max:
-    initial_values: [1.0, 1.0, 1.0, 1.0]
+    initial_values: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     learnable: True
     # For learnable sigma_max
-    min_values: [0.05, 0.05, 0.05, 0.05]
+    min_values: [0.05, 0.05, 0.05, 0.05, 0.05, 0.05]
     # Minimum value of sigma_max distribution (only if learnable)
     ema_weight: 0.99
     # EMA weight for sigma_max (only if learnable)

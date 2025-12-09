@@ -93,7 +93,7 @@ def main(cfg: DictConfig) -> None:
     # Set seeds and configure CUDA and cuDNN settings to ensure consistent precision
     set_seed(dist.rank)
     configure_cuda_for_consistent_precision()
-
+    # print(dataset_cfg)
     # Instantiate the dataset
     data_loader_kwargs = {
         "pin_memory": True,
@@ -113,14 +113,14 @@ def main(cfg: DictConfig) -> None:
         validation_dataset_cfg=validation_dataset_cfg,
         train_test_split=train_test_split,
     )
-
+    
     # Parse image configuration & update model args
     dataset_channels = len(dataset.input_channels())
     img_in_channels = dataset_channels
     img_shape = dataset.image_shape()
     img_out_channels = len(dataset.output_channels())
     patch_shape = (None, None)
-
+    # print(dataset_channels,img_in_channels,img_shape,img_out_channels)
     # Instantiate the model and move to device.
     if cfg.model.name not in (
         "sfm_encoder",
@@ -426,6 +426,11 @@ def main(cfg: DictConfig) -> None:
                         writer.add_scalar(
                             "validation_loss", average_valid_loss, cur_nimg
                         )
+                        # Print stats
+                        fields = []
+                        fields += [f"samples {cur_nimg:<9.1f}"]
+                        fields += [f"average_validation_loss {average_valid_loss}"]
+                        logger0.info(" ".join(fields))
 
                 if dist.rank == 0:
                     if (

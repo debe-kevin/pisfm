@@ -16,15 +16,15 @@
 
 # Hyperparameters
 hp:
-    training_duration: 8000000
+    training_duration: 30000000
     # Training duration based on the number of processed samples
     total_batch_size: 256
     # Total batch size
-    batch_size_per_gpu: 4 
+    batch_size_per_gpu: 8 #8
     # Batch size per GPU
     lr: 0.0002
     # Learning rate
-    grad_clip_threshold: null
+    grad_clip_threshold: 1e5
     # no gradient clipping for defualt non-patch-based training
     lr_decay: 1
     # LR decay rate
@@ -48,12 +48,8 @@ perf:
 # I/O
 io:
     # encoder_checkpoint_path: checkpoints/sfm_encoder.mdlus
-    # Where to load the regression checkpoint
     print_progress_freq: 10000
-    # How often to print progress
-    save_checkpoint_freq: 5000
-    # How often to save the checkpoints, measured in number of processed samples
-    validation_freq: 5000
-    # how often to record the validation loss, measured in number of processed samples
+    save_checkpoint_freq: 200000
+    save_n_recent_checkpoints: 20
+    validation_freq: 100000
     validation_steps: 10
-    # how many loss evaluations are used to compute the validation loss per checkpoint 

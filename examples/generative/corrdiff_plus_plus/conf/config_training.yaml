@@ -17,7 +17,7 @@
 hydra:
   job:
     chdir: true
-    name: sfm  # choose from ["sfm_encoder", "sfm", "sfm_two_stage"]
+    name: nextgems_sfm_multi_logpr_UNet_025lossweight  # choose from ["sfm_encoder", "sfm", "sfm_two_stage"]
   run:
     dir: ./outputs/${hydra:job.name}
 
@@ -26,7 +26,7 @@ defaults:
   - _self_
 
   # Dataset
-  - dataset/cwb_train
+  - dataset/nextgems_large
 
   # Model
   #- model/sfm_encoder
@@ -39,4 +39,4 @@ defaults:
   #- training/sfm_two_stage
 
   # Validation (comment out to disable validation)
-  - validation/cwb
+  - validation/nextgems_large

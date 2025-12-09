@@ -21,12 +21,15 @@ import torch
 from physicsnemo.utils.generative import InfiniteSampler
 from physicsnemo.distributed import DistributedManager
 
-from . import base, cwb, hrrrmini
+from . import base, nextgems
 
 
 # this maps all known dataset types to the corresponding init function
-known_datasets = {"cwb": cwb.get_zarr_dataset, "hrrr_mini": hrrrmini.HRRRMiniDataset}
-
+known_datasets = {
+    #"cwb": cwb.get_zarr_dataset,
+    # "hrrr_mini": hrrrmini.HRRRMiniDataset,
+    "nextgems": nextgems.NEXTGEMSDataset,
+}
 
 def init_train_valid_datasets_from_config(
     dataset_cfg: dict,
@@ -84,7 +87,6 @@ def init_dataset_from_config(
         # handled by init_train_valid_datasets_from_config
         del dataset_cfg["train_test_split"]
     dataset_init_func = known_datasets[dataset_type]
-
     dataset_obj = dataset_init_func(**dataset_cfg)
     if dataloader_cfg is None:
         dataloader_cfg = {}
