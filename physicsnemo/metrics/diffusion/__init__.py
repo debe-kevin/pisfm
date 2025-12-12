@@ -25,4 +25,4 @@ from .loss import (
     VELoss_dfsr,
     VPLoss,
 )
-from .sfm_loss import SFMEncoderLoss, SFMLoss
+from .sfm_loss import SFMEncoderLoss, SFMLoss, SFMLossConFIG

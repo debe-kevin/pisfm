@@ -155,7 +155,7 @@ def main(cfg: DictConfig) -> None:
         denoiser_net = SFMPrecondEmpty()
     else:  # sfm or sfm_two_stage
         denoiser_net = SFMPrecondSR(
-            img_in_channels=img_in_channels + model_args["N_grid_channels"],
+            img_in_channels=img_in_channels, #+ model_args["N_grid_channels"],
             **model_args,
         )
 

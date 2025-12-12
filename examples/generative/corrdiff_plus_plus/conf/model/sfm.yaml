@@ -43,5 +43,5 @@ model_args:
     # Minimum value of sigma_max distribution (only if learnable)
     ema_weight: 0.99
     # EMA weight for sigma_max (only if learnable)
-  use_x_low_conditioning: False
+  use_x_low_conditioning: True # False
   # Conditioning for the diffusion model on the upsampled ERA data [True, False]
