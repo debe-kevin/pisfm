@@ -29,7 +29,7 @@ from .base import ChannelMetadata, DownscalingDataset
 
 
 class NEXTGEMSDataset(DownscalingDataset):
-    """Reader for reduced-size DYAMOND dataset used for CorrDiff-mini."""
+    """Reader for NEXTGEMS dataset used for CorrDiff++."""
 
     def __init__(
         self,

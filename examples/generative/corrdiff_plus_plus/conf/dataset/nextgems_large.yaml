@@ -30,7 +30,7 @@ input_variables: [
   ]
 output_variables: ["uas","vas","tas","logpr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres pr
 invariant_variables: ["elev_mean","lsm_mean"]
-
+conservation_variables: ["logpr"] #variables on which are physical residuals are calculated (conservation)
 in_channels: [
   'tas','uas','vas','logpr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
   'ta850','ta700','ta500','ta300','ta200',

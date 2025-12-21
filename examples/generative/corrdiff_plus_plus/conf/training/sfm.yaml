@@ -16,14 +16,14 @@
 # Hyperparameters
 
 hp:
-    training_duration: 30000000
+    training_duration: 20000000
     # Training duration based on the number of processed samples
-    total_batch_size: 64 #no config 256 / config 1node 32
+    total_batch_size: 256 #256 #no config 256 / config 1node 32
     # Total batch size
     batch_size_per_gpu: 4 #no config 8 / config 1 node 4
     # Batch size per GPU
     lr: 0.0002
-    # Learning rate
+    # Learning rates
     grad_clip_threshold: 1e5
     # no gradient clipping for defualt non-patch-based training
     lr_decay: 1
