@@ -32,6 +32,10 @@ from helpers.sfm_utils import get_encoder
 from conflictfree.utils import get_gradient_vector, apply_gradient_vector
 from conflictfree.grad_operator import ConFIGOperator, PCGradOperator
 from typing import Literal
+import json
+from conflictfree import *
+from conflictfree.utils import *
+from conflictfree.length_model import *
 
 class UniProjectionLength(LengthModel):
     """
@@ -225,7 +229,6 @@ def main(cfg: DictConfig) -> None:
             encoder_loss_type=cfg.model.encoder_loss_type,
             encoder_loss_weight=cfg.model.encoder_loss_weight,
             physical_loss_weight=cfg.model.get("physical_loss_weight", 1.0),
-            logpr_channel_idx=3,
             logpr_mean_input=logpr_mean_input,
             logpr_std_input=logpr_std_input,
             logpr_mean_output=logpr_mean_output,
@@ -353,10 +356,14 @@ def main(cfg: DictConfig) -> None:
         grad_accumulator = None
         
         for _ in range(num_accumulation_rounds):
-            img_clean, img_lr, labels = next(dataset_iterator)
+            img_clean, img_lr, metadata = next(dataset_iterator)
             img_clean = img_clean.to(dist.device).float()
             img_lr = img_lr.to(dist.device).float()
 
+            # Move metadata to device if it contains tensors
+            if isinstance(metadata, dict) and 'lowres_conservation' in metadata:
+                metadata['lowres_conservation'] = metadata['lowres_conservation'].to(dist.device)
+            
             with torch.autocast("cuda", dtype=amp_dtype, enabled=enable_amp):
                 # Compute losses based on model type
                 if cfg.model.name == "pi_sfm":
@@ -366,11 +373,13 @@ def main(cfg: DictConfig) -> None:
                         encoder_net=encoder_net,
                         img_clean=img_clean,
                         img_lr=img_lr,
+                        metadata=metadata
                     )
                     loss_fm = loss_fm.sum() / batch_size_per_gpu
                     loss_enc = loss_enc.sum() / batch_size_per_gpu
                     loss_phys = loss_phys.sum() / batch_size_per_gpu
-                    
+                    if cur_nimg % (1000 * batch_size_per_gpu) == 0:
+                        print(loss_fm, loss_enc, loss_phys)
                     # Check physical loss warm-up
                     if cur_nimg >= PHYSICAL_LOSS_WARMUP and not physical_loss_enabled:
                         logger0.success(f"Physical loss ENABLED at step {cur_nimg}")
@@ -386,7 +395,6 @@ def main(cfg: DictConfig) -> None:
                         total_loss = loss_sfm
                     
                     loss_accum += total_loss / num_accumulation_rounds
-                        
                 else:
                     # Standard SFM model (with or without ConFIG)
                     if use_config:
@@ -465,7 +473,7 @@ def main(cfg: DictConfig) -> None:
             torch.distributed.all_reduce(loss_sum, op=torch.distributed.ReduceOp.SUM)
         average_loss = (loss_sum / dist.world_size).cpu().item()
         
-        # Synchronize gradients across ranks (ConFIG mode)
+        # ============== GRADIENT SYNCHRONIZATION ==============
         if use_config and grad_accumulator is not None:
             if dist.world_size > 1:
                 torch.distributed.all_reduce(
@@ -559,9 +567,12 @@ def main(cfg: DictConfig) -> None:
                 
                 with torch.no_grad():
                     for _ in range(cfg.training.io.validation_steps):
-                        img_clean_valid, img_lr_valid, labels_valid = next(validation_dataset_iterator)
+                        img_clean_valid, img_lr_valid, metadata_valid = next(validation_dataset_iterator)
                         img_clean_valid = img_clean_valid.to(dist.device).float().contiguous()
                         img_lr_valid = img_lr_valid.to(dist.device).float().contiguous()
+                        # Move metadata to device if needed
+                        if isinstance(metadata_valid, dict) and 'lowres_conservation' in metadata_valid:
+                            metadata_valid['lowres_conservation'] = metadata_valid['lowres_conservation'].to(dist.device)
                         
                         if cfg.model.name == "pi_sfm":
                             # Physical loss model: returns separate losses
@@ -570,6 +581,7 @@ def main(cfg: DictConfig) -> None:
                                 encoder_net=encoder_net,
                                 img_clean=img_clean_valid,
                                 img_lr=img_lr_valid,
+                                metadata=metadata_valid,
                             )
                             # Combine losses (weighted)
                             if physical_loss_enabled:
@@ -634,8 +646,8 @@ def main(cfg: DictConfig) -> None:
             tick_end_time = time.time()
             fields = [
                 f"samples {cur_nimg:<9.1f}",
-                f"training_loss {average_loss:<7.2f}",
-                f"training_loss_running_mean {average_loss_running_mean:<7.2f}",
+                f"training_loss {average_loss:<7.3f}",
+                f"training_loss_running_mean {average_loss_running_mean:<7.3f}",
                 f"learning_rate {current_lr:<7.8f}",
                 f"total_sec {(tick_end_time - start_time):<7.1f}",
                 f"sec_per_tick {(tick_end_time - tick_start_time):<7.1f}",

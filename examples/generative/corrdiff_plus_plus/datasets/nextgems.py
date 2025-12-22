@@ -27,7 +27,6 @@ from physicsnemo.utils.generative import convert_datetime_to_cftime
 
 from .base import ChannelMetadata, DownscalingDataset
 
-
 class NEXTGEMSDataset(DownscalingDataset):
     """Reader for NEXTGEMS dataset used for CorrDiff++."""
 
@@ -37,7 +36,8 @@ class NEXTGEMSDataset(DownscalingDataset):
         stats_path: str,
         input_variables: Union[List[str], None] = None,
         output_variables: Union[List[str], None] = None,
-        invariant_variables: Union[List[str], None] = None, #("elev_mean", "lsm_mean"),
+        invariant_variables: Union[List[str], None] = None,
+        conservation_variables: Union[List[str], None] = None,  # NEW: variables to conserve
         in_channels: Union[List[str], None] = None,
         out_channels: Union[List[str], None] = None,
         img_shape_x: int = None,
@@ -62,6 +62,16 @@ class NEXTGEMSDataset(DownscalingDataset):
             data_path, "invariant", invariant_variables, stack_axis=0
         )
 
+        # Load original low-res fields for conservation variables
+        self.conservation_variables = conservation_variables if conservation_variables else []
+        if self.conservation_variables:
+            (self.conservation_lowres, self.conservation_var_names) = _load_dataset(
+                data_path, "input", conservation_variables
+            )
+        else:
+            self.conservation_lowres = None
+            self.conservation_var_names = []
+
         # load temporal and spatial coordinates
         with xr.open_dataset(data_path) as ds:
             self.times = np.array(ds["time"])
@@ -77,15 +87,42 @@ class NEXTGEMSDataset(DownscalingDataset):
         (inv_mean, inv_std) = _load_stats(stats, self.invariant_variables, "invariant")
         self.input_mean = np.concatenate([input_mean, inv_mean], axis=0)
         self.input_std = np.concatenate([input_std, inv_std], axis=0)
-        # self.input_mean = input_mean
-        # self.input_std = input_std
 
         (self.output_mean, self.output_std) = _load_stats(
             stats, self.output_variables, "output"
         )
+        
+        # Load stats for conservation variables (from input stats)
+        if self.conservation_variables:
+            (self.conservation_mean, self.conservation_std) = _load_stats(
+                stats, self.conservation_var_names, "input"
+            )
+        else:
+            self.conservation_mean = None
+            self.conservation_std = None
 
     def __getitem__(self, idx):
-        """Return the data sample (output, input, 0) at index idx."""
+        """Return the data sample (output, input, metadata) at index idx.
+        
+        Returns
+        -------
+        tuple
+            (y, x, metadata) where:
+            - y: normalized output (high-res) [C, H_high, W_high]
+            - x: normalized input (upsampled low-res + invariants) [C, H_high, W_high]
+            - metadata: dict containing conservation information
+        
+        Notes
+        -----
+        For conservation variables (e.g., precipitation):
+        - Raw data: pr in physical units (kg/m²/s or mm/day)
+        - Stored as: normalized_logpr = (log(pr + 1e-5) - mean) / std
+        - In metadata['lowres_conservation']: ORIGINAL low-res in normalized log-space
+        - To get back to physical units: denormalize → exp → subtract offset → clip
+        
+        This ensures conservation constraints are enforced on the PHYSICAL variable,
+        not on the transformed/normalized version.
+        """
         x = self.upsample(self.input[idx].copy())
 
         # add invariants to input
@@ -97,7 +134,34 @@ class NEXTGEMSDataset(DownscalingDataset):
 
         x = self.normalize_input(x)
         y = self.normalize_output(y)
-        return (y, x, 0)
+        
+        # Prepare conservation metadata (original low-res, NOT upsampled)
+        if self.conservation_lowres is not None:
+            # Get original low-res for conservation variables
+            x_lowres_conservation = self.conservation_lowres[idx].copy()  # [C_cons, H_low, W_low]
+            
+            # Normalize using input stats
+            x_lowres_conservation = self.normalize_conservation(x_lowres_conservation)
+            
+            # Create metadata dictionary
+            metadata = {
+                'has_conservation': True,
+                'lowres_conservation': x_lowres_conservation,  # [C_cons, H_low, W_low]
+                'conservation_var_indices': self._get_conservation_indices(),  # Which channels in input/output
+            }
+        else:
+            metadata = {'has_conservation': False}
+        
+        return (y, x, metadata)
+    
+    def _get_conservation_indices(self):
+        """Get the channel indices of conservation variables in input/output tensors."""
+        indices = []
+        for var_name in self.conservation_var_names:
+            if var_name in self.input_variables:
+                idx = self.input_variables.index(var_name)
+                indices.append(idx)
+        return indices
 
     def __len__(self):
         return self.input.shape[0]
@@ -140,6 +204,14 @@ class NEXTGEMSDataset(DownscalingDataset):
     def denormalize_input(self, x: np.ndarray) -> np.ndarray:
         """Convert input from normalized data to physical units."""
         return x * self.input_std + self.input_mean
+    
+    def normalize_conservation(self, x: np.ndarray) -> np.ndarray:
+        """Normalize conservation variables (low-res)."""
+        return (x - self.conservation_mean) / self.conservation_std
+    
+    def denormalize_conservation(self, x: np.ndarray) -> np.ndarray:
+        """Denormalize conservation variables (low-res)."""
+        return x * self.conservation_std + self.conservation_mean
 
     def normalize_output(self, x: np.ndarray) -> np.ndarray:
         """Convert output from physical units to normalized data."""
@@ -159,7 +231,6 @@ class NEXTGEMSDataset(DownscalingDataset):
         y = np.empty(y_shape, dtype=np.float32)
         _zoom_extrapolate(x, y, self.upsample_factor)
         return y
-
 
 def _load_dataset(data_path, group, variables=None, stack_axis=1):
     with xr.open_dataset(data_path, group=group) as ds:

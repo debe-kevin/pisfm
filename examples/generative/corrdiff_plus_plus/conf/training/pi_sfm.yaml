@@ -20,13 +20,13 @@ hp:
     # Training duration based on the number of processed samples
     use_config: true
     #Enables ConFIG (gradient surgery) with True, if False standard gradient calculation is used
-    physical_loss_warmup: 20000
+    physical_loss_warmup: 0
     # Enables physical loss if training step >= physical_loss_warmup
-    total_batch_size: 64 #256 #no config 256 / config 1node 32
+    total_batch_size: 128 #256 #no config 256 / config 1node 32
     # Total batch size
-    batch_size_per_gpu: 4 #no config 8 / config 1 node 4
+    batch_size_per_gpu: 2 #no config 8 / config 1 node 4
     # Batch size per GPU
-    lr: 0.0002
+    lr: 0.0001 #0.0002
     # Learning rates
     grad_clip_threshold: 1e5
     # no gradient clipping for defualt non-patch-based training
