@@ -26,7 +26,7 @@ defaults:
   - _self_
 
   # Dataset
-  - dataset/nextgems_large
+  - dataset/nextgems_generate_large
 
   # Generation
   - generation/sfm

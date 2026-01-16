@@ -27,7 +27,6 @@ encoder_loss_type: l2
 # Regularizer for the SFM model [null, l2, l1]
 encoder_loss_weight: 0.25 #0.25 # 0 for 1x1conv and 0.25 for UNet
 # Regularizer weight for the SFM model [null, float]
-physical_loss_type: "relative"
 # Loss type for the physical based loss ["relative","absolute","normalized"]. Default is absolute
 physical_loss_weight: 1.0
 # Physical loss weight (only matters if training.hp.use_config is set to False)

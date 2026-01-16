@@ -153,16 +153,17 @@ def main(cfg: DictConfig) -> None:
     }
     
     standard_model_cfgs = {
-        "sfm": {"gridtype": "sinusoidal", "N_grid_channels": 4},
+        # "sfm": {"gridtype": "sinusoidal", "N_grid_channels": 4},
+        "sfm": {},
         "sfm_two_stage": {"gridtype": "sinusoidal", "N_grid_channels": 4},
         "sfm_encoder": {},
-        "pi_sfm": {"gridtype": "sinusoidal", "N_grid_channels": 4},
+        # "pi_sfm": {"gridtype": "sinusoidal", "N_grid_channels": 4},
+        "pi_sfm": {},
     }
 
     model_args.update(standard_model_cfgs[cfg.model.name])
     if hasattr(cfg.model, "model_args"):
         model_args.update(OmegaConf.to_container(cfg.model.model_args))
-
     # Instantiate denoiser network
     if cfg.model.name == "sfm_encoder":
         denoiser_net = SFMPrecondEmpty()
@@ -216,27 +217,39 @@ def main(cfg: DictConfig) -> None:
         # Load statistics for physical loss
         with open(dataset_cfg.get("stats_path", "."), "r") as f:
             stats = json.load(f)
-        
-        logpr_mean_input = stats["input"]["logpr"]["mean"]
-        logpr_std_input = stats["input"]["logpr"]["std"]
-        logpr_mean_output = stats["output"]["logpr"]["mean"]
-        logpr_std_output = stats["output"]["logpr"]["std"]
+        if not cfg.model.get("use_log_precipitation", "False"):
+            logpr_mean_input = stats["input"]["pr"]["mean"]
+            logpr_std_input = stats["input"]["pr"]["std"]
+            logpr_mean_output = stats["output"]["pr"]["mean"]
+            logpr_std_output = stats["output"]["pr"]["std"]
+        else:
+            logpr_mean_input = stats["input"]["logpr"]["mean"]
+            logpr_std_input = stats["input"]["logpr"]["std"]
+            logpr_mean_output = stats["output"]["logpr"]["mean"]
+            logpr_std_output = stats["output"]["logpr"]["std"]
+        hus_mean_input = stats["input"]["hus_sfc"]["mean"]
+        hus_std_input = stats["input"]["hus_sfc"]["std"]
+        hus_mean_output = stats["output"]["hus_sfc"]["mean"]
+        hus_std_output = stats["output"]["hus_sfc"]["std"]
         upsample_factor = dataset.upsample_factor
-
         # Always use PISFMLossConFIG (returns separate losses)
         # Works for both standard and ConFIG modes
         loss_fn = PISFMLossConFIG(
             encoder_loss_type=cfg.model.encoder_loss_type,
-            encoder_loss_weight=cfg.model.encoder_loss_weight,
-            physical_loss_weight=cfg.model.get("physical_loss_weight", 1.0),
             logpr_mean_input=logpr_mean_input,
             logpr_std_input=logpr_std_input,
             logpr_mean_output=logpr_mean_output,
             logpr_std_output=logpr_std_output,
+            hus_mean_input=hus_mean_input,
+            hus_std_input=hus_std_input,
+            hus_mean_output=hus_mean_output,
+            hus_std_output=hus_std_output,
             upsample_factor=upsample_factor,
-            physical_loss_type= cfg.model.get("physical_loss_type", "absolute"),
-            physical_loss_epsilon=1e-6,
+            # physical_loss_type=cfg.model.get("physical_loss_type", "l2"),
+            # divergence_penalty=cfg.model.get("divergence_penalty", False),
+            use_log_precipitation=cfg.model.get("use_log_precipitation", "False"),
             sigma_min=cfg.model.sigma_min,
+            conservation_loss_mode=cfg.model.get("conservation_loss_mode", "log"),
         )
         loss_fn_encoder = SFMEncoderLoss(encoder_loss_type="l2")
     else:
@@ -258,8 +271,8 @@ def main(cfg: DictConfig) -> None:
 
     # Initialize gradient surgery operator (only if using ConFIG)
     if use_config:
-        # operator = ConFIGOperator()
-        operator = ConFIGOperator(length_model=UniProjectionLength()) # Modification of the grad normalization
+        operator = ConFIGOperator()
+        # operator = ConFIGOperator(length_model=UniProjectionLength()) # Modification of the grad normalization
         logger0.info("Using ConFIG operator for gradient surgery")
 
     # Enable distributed data parallel
@@ -347,6 +360,8 @@ def main(cfg: DictConfig) -> None:
     PHYSICAL_LOSS_WARMUP = cfg.training.hp.get("physical_loss_warmup", 0)
     physical_loss_enabled = (PHYSICAL_LOSS_WARMUP == 0)
 
+    # MEMORY-OPTIMIZED TRAINING LOOP
+    # Replace the main training loop section in train.py
     while not done:
         tick_start_nimg = cur_nimg
         tick_start_time = time.time()
@@ -355,31 +370,38 @@ def main(cfg: DictConfig) -> None:
         loss_accum = 0
         grad_accumulator = None
         
-        for _ in range(num_accumulation_rounds):
+        for round_idx in range(num_accumulation_rounds):
             img_clean, img_lr, metadata = next(dataset_iterator)
             img_clean = img_clean.to(dist.device).float()
             img_lr = img_lr.to(dist.device).float()
 
-            # Move metadata to device if it contains tensors
             if isinstance(metadata, dict) and 'lowres_conservation' in metadata:
                 metadata['lowres_conservation'] = metadata['lowres_conservation'].to(dist.device)
             
             with torch.autocast("cuda", dtype=amp_dtype, enabled=enable_amp):
                 # Compute losses based on model type
                 if cfg.model.name == "pi_sfm":
-                    # Physical loss model: always returns separate losses
-                    loss_fm, loss_enc, loss_phys = loss_fn(
+                    loss_fm, loss_enc, loss_phys_pr, loss_phys_hus = loss_fn(
                         denoiser_net=ddp_denoiser_net,
                         encoder_net=encoder_net,
                         img_clean=img_clean,
                         img_lr=img_lr,
                         metadata=metadata
                     )
+                    loss_phys_pr = loss_phys_pr.sum() / batch_size_per_gpu
+                    loss_phys_hus = loss_phys_hus.sum() / batch_size_per_gpu
                     loss_fm = loss_fm.sum() / batch_size_per_gpu
                     loss_enc = loss_enc.sum() / batch_size_per_gpu
-                    loss_phys = loss_phys.sum() / batch_size_per_gpu
-                    if cur_nimg % (1000 * batch_size_per_gpu) == 0:
-                        print(loss_fm, loss_enc, loss_phys)
+                    loss_phys = loss_phys_hus + loss_phys_pr
+
+                    if dist.rank == 0 and cur_nimg % (500 * batch_size_per_gpu) == 0:
+                        # Print the three losses and the current image number (cur_img)
+                        logger0.success(f"Physical loss = {loss_phys.item()}, "
+                                        f"PR loss = {loss_phys_pr.item()}, "
+                                        f"HUSS loss = {loss_phys_hus.item()}, "
+                                        f"FM loss = {loss_fm.item()}, "
+                                        f"Encoder loss = {loss_enc.item()}, "
+                                        f"Current image number = {cur_nimg}, {batch_size_per_gpu}")
                     # Check physical loss warm-up
                     if cur_nimg >= PHYSICAL_LOSS_WARMUP and not physical_loss_enabled:
                         logger0.success(f"Physical loss ENABLED at step {cur_nimg}")
@@ -395,8 +417,13 @@ def main(cfg: DictConfig) -> None:
                         total_loss = loss_sfm
                     
                     loss_accum += total_loss / num_accumulation_rounds
+                    
+                    loss_fm_log = loss_fm
+                    loss_enc_log = loss_enc
+                    loss_phys_log = loss_phys if physical_loss_enabled else None
+                    
                 else:
-                    # Standard SFM model (with or without ConFIG)
+                    # Standard SFM model
                     if use_config:
                         loss_fm, loss_enc = loss_fn(
                             denoiser_net=ddp_denoiser_net,
@@ -408,7 +435,6 @@ def main(cfg: DictConfig) -> None:
                         loss_enc = loss_enc.sum() / batch_size_per_gpu
                         total_loss = loss_fm + cfg.model.encoder_loss_weight * loss_enc
                     else:
-                        # Standard training: single combined loss
                         total_loss = loss_fn(
                             denoiser_net=ddp_denoiser_net,
                             encoder_net=encoder_net,
@@ -419,52 +445,70 @@ def main(cfg: DictConfig) -> None:
                     
                     loss_accum += total_loss / num_accumulation_rounds
 
+            del img_clean, img_lr
+            if isinstance(metadata, dict):
+                if 'lowres_conservation' in metadata:
+                    del metadata['lowres_conservation']
+            
             # ============== GRADIENT COMPUTATION ==============
             if use_config:
-                # ConFIG mode: compute separate gradients and apply gradient surgery
                 if cfg.model.name == "pi_sfm":
-                    # Gradient for combined SFM loss (FM + encoder)
                     optimizer.zero_grad(set_to_none=True)
-                    loss_sfm.backward(retain_graph=True)
+                    loss_sfm.backward(retain_graph=physical_loss_enabled)
                     grads_sfm = get_joint_gradient_vector(
                         [ddp_denoiser_net, encoder_net], none_grad_mode="zero"
                     ).detach()
                     
-                    # Gradient for physical loss (only after warm-up)
+                    del loss_sfm, loss_fm, loss_enc
+                    
                     if physical_loss_enabled:
                         optimizer.zero_grad(set_to_none=True)
-                        loss_phys.backward(retain_graph=True)
+                        loss_phys.backward(retain_graph=False)
                         grads_phys = get_joint_gradient_vector(
                             [ddp_denoiser_net, encoder_net], none_grad_mode="zero"
                         ).detach()
+                        del loss_phys, loss_phys_pr, loss_phys_hus
                     else:
                         grads_phys = None
+                    
+                    del total_loss
                     
                     optimizer.zero_grad(set_to_none=True)
                     
                     # ConFIG projection
                     grads_list = [g for g in (grads_sfm, grads_phys) if g is not None]
-                    joint_grad = operator.calculate_gradient(grads=grads_list)
-                    del grads_list, grads_sfm, grads_phys
+                    if len(grads_list) == 1:
+                        # Only one loss active (during warmup), no conflict to resolve
+                        joint_grad = grads_list[0]
+                    else:
+                        joint_grad = operator.calculate_gradient(grads=grads_list)
+                    
+                    del grads_list, grads_sfm
+                    if grads_phys is not None:
+                        del grads_phys
                 else:
-                    # Standard ConFIG with SFM (combined FM + encoder)
                     optimizer.zero_grad(set_to_none=True)
                     total_loss.backward(retain_graph=False)
                     joint_grad = get_joint_gradient_vector(
                         [ddp_denoiser_net, encoder_net], none_grad_mode="zero"
                     ).detach()
+                    del total_loss
                 
                 # Accumulate projected gradient
                 if grad_accumulator is None:
                     grad_accumulator = joint_grad
                 else:
-                    grad_accumulator += joint_grad
+                    grad_accumulator.add_(joint_grad)
+                    del joint_grad
                     
             else:
-                # Standard mode: direct backpropagation on combined loss
-                # This works for both pi_sfm (with physical loss) and standard sfm
+                # Standard mode
                 total_loss.backward()
-                # Gradients accumulate automatically in model parameters
+                del total_loss
+            
+            # CHANGE 35: Clear CUDA cache every few rounds to prevent fragmentation
+            # if round_idx % max(1, num_accumulation_rounds // 2) == 0:
+            #     torch.cuda.empty_cache()
 
         # ============== LOSS SYNCHRONIZATION ==============
         loss_sum = torch.tensor([loss_accum], device=dist.device)
@@ -472,6 +516,7 @@ def main(cfg: DictConfig) -> None:
             torch.distributed.barrier()
             torch.distributed.all_reduce(loss_sum, op=torch.distributed.ReduceOp.SUM)
         average_loss = (loss_sum / dist.world_size).cpu().item()
+        del loss_sum
         
         # ============== GRADIENT SYNCHRONIZATION ==============
         if use_config and grad_accumulator is not None:
@@ -479,8 +524,8 @@ def main(cfg: DictConfig) -> None:
                 torch.distributed.all_reduce(
                     grad_accumulator, op=torch.distributed.ReduceOp.SUM
                 )
-                grad_accumulator /= dist.world_size
-            grad_accumulator /= num_accumulation_rounds
+                grad_accumulator.div_(dist.world_size)
+            grad_accumulator.div_(num_accumulation_rounds)
 
         # Update running mean
         average_loss_running_mean += (
@@ -492,12 +537,14 @@ def main(cfg: DictConfig) -> None:
             writer.add_scalar("training_loss", average_loss, cur_nimg)
             writer.add_scalar("training_loss_running_mean", average_loss_running_mean, cur_nimg)
             
-            # Log individual loss components for pi_sfm (if available)
-            if cfg.model.name == "pi_sfm" and 'loss_fm' in locals():
-                writer.add_scalar("loss_components/fm", loss_fm.item(), cur_nimg)
-                writer.add_scalar("loss_components/encoder", loss_enc.item(), cur_nimg)
-                if physical_loss_enabled:
-                    writer.add_scalar("loss_components/physical", loss_phys.item(), cur_nimg)
+            if cfg.model.name == "pi_sfm" and 'loss_fm_log' in locals():
+                writer.add_scalar("loss_components/fm", loss_fm_log.item(), cur_nimg)
+                writer.add_scalar("loss_components/encoder", loss_enc_log.item(), cur_nimg)
+                if physical_loss_enabled and loss_phys_log is not None:
+                    writer.add_scalar("loss_components/physical", loss_phys_log.item(), cur_nimg)
+                del loss_fm_log, loss_enc_log
+                if loss_phys_log is not None:
+                    del loss_phys_log
 
         # Reset running mean at periodic intervals
         if is_time_for_periodic_task(
@@ -520,20 +567,19 @@ def main(cfg: DictConfig) -> None:
 
         # ============== APPLY GRADIENTS ==============
         if use_config:
-            # Apply accumulated ConFIG gradient
             apply_joint_gradient_vector(
                 [denoiser_net, encoder_net],
                 grad_accumulator,
                 none_grad_mode="zero",
                 zero_grad_mode="pad_value",
             )
+            del grad_accumulator
             grad_accumulator = None
-        # else: gradients already in parameters from backward()
-
-        # Handle NaNs and clip gradients
-        for param in denoiser_net.parameters():
-            if param.grad is not None:
-                torch.nan_to_num(param.grad, nan=0, posinf=1e5, neginf=-1e5, out=param.grad)
+        # clear any nans from the denoiser
+        with torch.no_grad():
+            for param in denoiser_net.parameters():
+                if param.grad is not None:
+                    torch.nan_to_num(param.grad, nan=0, posinf=1e5, neginf=-1e5, out=param.grad)
         
         handle_and_clip_gradients(
             denoiser_net, grad_clip_threshold=cfg.training.hp.grad_clip_threshold
@@ -550,11 +596,16 @@ def main(cfg: DictConfig) -> None:
         if ema_rampup_ratio is not None:
             ema_halflife_nimg = min(ema_halflife_nimg, cur_nimg * ema_rampup_ratio)
         ema_beta = 0.5 ** (cfg.training.hp.total_batch_size / max(ema_halflife_nimg, 1e-8))
-        for p_ema, p_net in zip(denoiser_ema.parameters(), denoiser_net.parameters()):
-            p_ema.copy_(p_net.detach().lerp(p_ema, ema_beta))
+        
+        with torch.no_grad():
+            for p_ema, p_net in zip(denoiser_ema.parameters(), denoiser_net.parameters()):
+                p_ema.copy_(p_net.detach().lerp(p_ema, ema_beta))
 
         cur_nimg += cfg.training.hp.total_batch_size
         done = cur_nimg >= cfg.training.hp.training_duration
+
+        # Clear CUDA cache before validation
+        # torch.cuda.empty_cache()
 
         # ============== VALIDATION ==============
         if validation_dataset_iterator is not None:
@@ -566,50 +617,56 @@ def main(cfg: DictConfig) -> None:
                 rmse_encoder_valid_accum_mean = 0
                 
                 with torch.no_grad():
-                    for _ in range(cfg.training.io.validation_steps):
+                    for val_step in range(cfg.training.io.validation_steps):
                         img_clean_valid, img_lr_valid, metadata_valid = next(validation_dataset_iterator)
                         img_clean_valid = img_clean_valid.to(dist.device).float().contiguous()
                         img_lr_valid = img_lr_valid.to(dist.device).float().contiguous()
-                        # Move metadata to device if needed
+                        
                         if isinstance(metadata_valid, dict) and 'lowres_conservation' in metadata_valid:
                             metadata_valid['lowres_conservation'] = metadata_valid['lowres_conservation'].to(dist.device)
                         
                         if cfg.model.name == "pi_sfm":
-                            # Physical loss model: returns separate losses
-                            loss_fm_valid, loss_enc_valid, loss_phys_valid = loss_fn(
+                            loss_fm_valid, loss_enc_valid, loss_phys_pr_valid, loss_phys_hus_valid = loss_fn(
                                 denoiser_net=ddp_denoiser_net,
                                 encoder_net=encoder_net,
                                 img_clean=img_clean_valid,
                                 img_lr=img_lr_valid,
                                 metadata=metadata_valid,
                             )
-                            # Combine losses (weighted)
+                            loss_phys_valid = loss_phys_pr_valid + loss_phys_hus_valid
+                            # Compute scalar immediately and delete tensors
                             if physical_loss_enabled:
-                                loss_valid = (loss_fm_valid + 
-                                            cfg.model.encoder_loss_weight * loss_enc_valid + 
-                                            cfg.model.physical_loss_weight * loss_phys_valid)
+                                loss_valid_scalar = (loss_fm_valid + 
+                                                   cfg.model.encoder_loss_weight * loss_enc_valid + 
+                                                   cfg.model.physical_loss_weight * loss_phys_valid).sum()
                             else:
-                                loss_valid = loss_fm_valid + cfg.model.encoder_loss_weight * loss_enc_valid
+                                loss_valid_scalar = (loss_fm_valid + 
+                                                   cfg.model.encoder_loss_weight * loss_enc_valid).sum()
+                            
+                            del loss_fm_valid, loss_enc_valid, loss_phys_valid
+                            
                         elif use_config:
-                            # ConFIG mode without physical loss
                             loss_fm_valid, loss_enc_valid = loss_fn(
                                 denoiser_net=ddp_denoiser_net,
                                 encoder_net=encoder_net,
                                 img_clean=img_clean_valid,
                                 img_lr=img_lr_valid,
                             )
-                            loss_valid = loss_fm_valid + loss_enc_valid
+                            loss_valid_scalar = (loss_fm_valid + loss_enc_valid).sum()
+                            del loss_fm_valid, loss_enc_valid
                         else:
-                            # Standard mode
                             loss_valid = loss_fn(
                                 denoiser_net=ddp_denoiser_net,
                                 encoder_net=encoder_net,
                                 img_clean=img_clean_valid,
                                 img_lr=img_lr_valid,
                             )
+                            loss_valid_scalar = loss_valid.sum()
+                            del loss_valid
                         
-                        loss_valid = (loss_valid.sum() / batch_size_per_gpu).cpu().item()
-                        valid_loss_accum += loss_valid / cfg.training.io.validation_steps
+                        loss_valid_item = (loss_valid_scalar / batch_size_per_gpu).cpu().item()
+                        del loss_valid_scalar
+                        valid_loss_accum += loss_valid_item / cfg.training.io.validation_steps
 
                         if cfg.model.name in ["sfm", "pi_sfm"]:
                             rmse_encoder_valid = loss_fn_encoder(
@@ -621,22 +678,31 @@ def main(cfg: DictConfig) -> None:
                             rmse_encoder_valid_accum_mean += (
                                 rmse_encoder_valid.mean((0, 2, 3)) / cfg.training.io.validation_steps
                             )
+                            del rmse_encoder_valid
+                        
+                        del img_clean_valid, img_lr_valid
+                        if isinstance(metadata_valid, dict) and 'lowres_conservation' in metadata_valid:
+                            del metadata_valid['lowres_conservation']
+                
 
                 valid_loss_sum = torch.tensor([valid_loss_accum], device=dist.device)
                 if dist.world_size > 1:
                     torch.distributed.barrier()
                     torch.distributed.all_reduce(valid_loss_sum, op=torch.distributed.ReduceOp.SUM)
                 
-                average_valid_loss = valid_loss_sum / dist.world_size
+                average_valid_loss = (valid_loss_sum / dist.world_size).item()
+                del valid_loss_sum
+                
                 if dist.rank == 0:
                     writer.add_scalar("validation_loss", average_valid_loss, cur_nimg)
                     logger0.info(f"samples {cur_nimg:<9.1f} average_validation_loss {average_valid_loss}")
 
-                # Update sigma_max if learnable
-                if dist.rank == 0:
                     if (cfg.model.name in ["sfm", "pi_sfm"] and 
                         cfg.model.model_args["sigma_max"]["learnable"]):
                         denoiser_net.update_sigma_max(rmse_encoder_valid_accum_mean)
+                
+                # Clear cache after validation
+                # torch.cuda.empty_cache()
 
         # ============== LOGGING ==============
         if is_time_for_periodic_task(
@@ -646,8 +712,8 @@ def main(cfg: DictConfig) -> None:
             tick_end_time = time.time()
             fields = [
                 f"samples {cur_nimg:<9.1f}",
-                f"training_loss {average_loss:<7.3f}",
-                f"training_loss_running_mean {average_loss_running_mean:<7.3f}",
+                f"training_loss {average_loss:<7.2f}",
+                f"training_loss_running_mean {average_loss_running_mean:<7.2f}",
                 f"learning_rate {current_lr:<7.8f}",
                 f"total_sec {(tick_end_time - start_time):<7.1f}",
                 f"sec_per_tick {(tick_end_time - tick_start_time):<7.1f}",
@@ -677,6 +743,7 @@ def main(cfg: DictConfig) -> None:
                 optimizer=optimizer,
                 epoch=cur_nimg,
             )
+        
 
     logger0.info("Training Completed.")
 

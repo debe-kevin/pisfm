@@ -15,149 +15,69 @@
 # limitations under the License.
 
 from typing import List, Union
-
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from physicsnemo.models.diffusion import SongUNetPosEmbd
 
-class PISFMLossConFIG:
-    """
-    Loss function for Stochastic Flow Matching with Physics-Informed constraint.
-    
-    Includes a physical loss term that ensures LOCAL conservation of total precipitation.
-    LOCAL conservation = we verify that each low-resolution grid cell's
-    precipitation equals the sum of its corresponding high-resolution grid cells.
-    
-    TRANSFORMATION PIPELINE FOR CONSERVATION:
-    =========================================
-    
-    Dataset Creation:
-    -----------------
-    Raw precipitation (kg/m²/s) → log(pr + 1e-5) → normalize → store
-    
-    In Training Loop:
-    -----------------
-    1. Low-res target (from metadata):
-       normalized_logpr [H_low, W_low] → denormalize → exp → subtract 1e-5 → pr [H_low, W_low]
-    
-    2. High-res prediction (from model):
-       normalized_logpr [H_high, W_high] → denormalize → exp → subtract 1e-5 → pr [H_high, W_high]
-       → avg_pool → pr [H_low, W_low]
-    
-    3. Compare:
-       pr_pred [H_low, W_low] vs pr_target [H_low, W_low]
-       Both in PHYSICAL UNITS (kg/m²/s)
-    
-    This correctly handles:
-    - Different normalization stats for input vs output
-    - Log transformation that was applied to handle precipitation's log-normal distribution
-    - Local (per-grid-cell) mass conservation instead of global sums
-    - No upsampling artifacts in the target field
-    
-    Parameters
-    ----------
-    encoder_loss_type: str
-        Type of loss to use ["l1", "l2", None]
-    encoder_loss_weight: float
-        Regularizer loss weights, by defaults 0.1.
-    physical_loss_weight: float
-        Weight for the physical conservation loss, by default 1.0.
-    logpr_mean_input: float
-        Mean value used for normalizing log precipitation in INPUT data.
-    logpr_std_input: float
-        Standard deviation used for normalizing log precipitation in INPUT data.
-    logpr_mean_output: float
-        Mean value used for normalizing log precipitation in OUTPUT data.
-    logpr_std_output: float
-        Standard deviation used for normalizing log precipitation in OUTPUT data.
-    upsample_factor: int
-        The factor by which low-res is upsampled (e.g., 2, 4, 8, 10).
-        Used to coarsen high-res back to low-res for local mass conservation check.
-    physical_loss_type: str
-        How to compute physical loss: "relative" (default), "absolute", or "normalized"
-        "relative" multiplies by 100 before squaring to get percentage-scale errors
-    physical_loss_epsilon: float
-        Small constant to avoid division by zero in relative loss, default 1e-6
-    sigma_min: Union[List[float], float]
-        Minimum value of noise sigma, default 2e-3
-        Protects against values near zero that result in loss explosion.
-    sigma_data: float
-        EDM weighting, default 0.5
-    """
 
+class PISFMLossConFIG:
     def __init__(
         self,
         encoder_loss_type: str = "l2",
-        encoder_loss_weight: float = 0.1,
-        physical_loss_weight: float = 1.0,
         logpr_mean_input: float = None,
         logpr_std_input: float = None,
         logpr_mean_output: float = None,
         logpr_std_output: float = None,
+        hus_mean_input: float = None,
+        hus_std_input: float = None,
+        hus_mean_output: float = None,
+        hus_std_output: float = None,
         upsample_factor: int = None,
-        physical_loss_type: str = "relative",
-        physical_loss_epsilon: float = 1e-6,
+        physical_loss_type: str = "log",  # CHANGED: new default
+        divergence_penalty: bool = False,
         sigma_min: Union[List[float], float] = 0.002,
         sigma_data: float = 0.5,
+        # NEW PARAMETERS:
+        use_log_precipitation: bool = True,
+        conservation_loss_mode: str = "log",  # 'log', 'symmetric', 'hybrid', 'relative', 'l2'
+        hybrid_threshold: float = 1e-3,  # Threshold for hybrid mode
     ):
-        """
-        Loss function for Stochastic Flow Matching with Physics-Informed constraint.
-        
-        Parameters
-        ----------
-        encoder_loss_type: str, optional
-            Type of loss to use ["l1", "l2", None], defaults to 'l2'
-        encoder_loss_weight: float, optional
-            Regularizer loss weights, by defaults 0.1.
-        physical_loss_weight: float, optional
-            Weight for the physical conservation loss, by default 1.0.
-        logpr_mean_input: float
-            Mean value for INPUT log precipitation normalization. Must be provided.
-        logpr_std_input: float
-            Std dev for INPUT log precipitation normalization. Must be provided.
-        logpr_mean_output: float
-            Mean value for OUTPUT log precipitation normalization. Must be provided.
-        logpr_std_output: float
-            Std dev for OUTPUT log precipitation normalization. Must be provided.
-        upsample_factor: int
-            The upsampling factor (e.g., 2, 4, 8, 10). Used to coarsen both high-res
-            prediction and upsampled low-res back to original resolution for local
-            mass conservation verification. Must be provided.
-        physical_loss_type: str, optional
-            Type of physical loss: "relative" (% error), "absolute", or "normalized"
-            Defaults to "relative" which multiplies by 100 for proper magnitude with ConFIG
-        physical_loss_epsilon: float, optional
-            Small constant for numerical stability in relative loss, default 1e-6
-        sigma_min: Union[List[float], float], optional
-            Minimum value of noise sigma, default 2e-3
-        sigma_data: float, optional
-            EDM weighting, default 0.5
-        """
+        self.use_log_precipitation = use_log_precipitation
         self.encoder_loss_type = encoder_loss_type
-        self.encoder_loss_weight = encoder_loss_weight
-        self.physical_loss_weight = physical_loss_weight
+        # self.encoder_loss_weight = encoder_loss_weight
+        # self.physical_loss_weight = physical_loss_weight
         self.sigma_min = sigma_min
         self.sigma_data = sigma_data
         self.physical_loss_type = physical_loss_type
-        self.physical_loss_epsilon = physical_loss_epsilon
+        self.divergence_penalty = divergence_penalty
+        # self.physical_loss_epsilon = physical_loss_epsilon
 
         if encoder_loss_type not in ["l1", "l2", None]:
             raise ValueError(
                 f"encoder_loss_type should be one of ['l1', 'l2', None] not {encoder_loss_type}"
             )
         
-        if physical_loss_type not in ["relative", "absolute", "normalized"]:
+        # Store latitude and loss mode
+        self.conservation_loss_mode = conservation_loss_mode
+        self.hybrid_threshold = hybrid_threshold
+
+        # Validate conservation_loss_mode
+        if conservation_loss_mode not in ["log", "symmetric", "hybrid", "relative", "l2"]:
             raise ValueError(
-                f"physical_loss_type should be one of ['relative', 'absolute', 'normalized'] not {physical_loss_type}"
+                f"conservation_loss_mode should be one of ['log', 'symmetric', 'hybrid', 'relative', 'l2'] "
+                f"not {conservation_loss_mode}"
             )
         
         if any(x is None for x in [logpr_mean_input, logpr_std_input, 
-                                     logpr_mean_output, logpr_std_output]):
+                                     logpr_mean_output, logpr_std_output, hus_mean_input,
+                                     hus_mean_output, hus_std_input, hus_std_output]):
             raise ValueError(
-                "logpr_mean_input, logpr_std_input, logpr_mean_output, and "
-                "logpr_std_output must all be provided for physical loss computation"
+                "logpr_mean_input, logpr_std_input, logpr_mean_output, " \
+                "logpr_std_output and hus_mean_input, hus_mean_output, hus_std_input, " \
+                "hus_std_outputmust all be provided for physical loss computation"
             )
         
         if upsample_factor is None:
@@ -167,119 +87,273 @@ class PISFMLossConFIG:
         self.logpr_std_input = logpr_std_input
         self.logpr_mean_output = logpr_mean_output
         self.logpr_std_output = logpr_std_output
+        self.hus_mean_input = hus_mean_input
+        self.hus_mean_output = hus_mean_output
+        self.hus_std_input = hus_std_input
+        self.hus_std_output = hus_std_output
         self.upsample_factor = upsample_factor
+
+    def _get_cos_weights(self, lat_hr: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """
+        Compute and cache cos(lat) weights for the high-res grid.
+        
+        Args:
+            lat_hr: 1D tensor of latitude values in degrees [H_hr]
+            device: torch device
+            
+        Returns:
+            2D weight tensor [H_hr, W_hr] normalized for coarsening
+        """
+        lat_rad = torch.deg2rad(lat_hr.to(device))
+        cos_weights_1d = torch.cos(lat_rad)  # [H_hr]
+        # Expand to 2D (same weights for all longitudes)
+        cos_weights_2d = cos_weights_1d.unsqueeze(1)  # [H_hr, 1] - will broadcast
+        return cos_weights_2d
+
+    def _cosine_weighted_coarsen(
+        self,
+        field_hr: torch.Tensor,
+        lat_hr: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Coarsen a high-resolution field using cos(lat) area weighting.
+        
+        Args:
+            field_hr: High-res field [B, C, H_hr, W_hr]
+            lat_hr: 1D latitude array [H_hr] in degrees
+            
+        Returns:
+            Coarsened field [B, C, H_lr, W_lr]
+        """
+        B, C, H_hr, W_hr = field_hr.shape
+        factor = self.upsample_factor
+        H_lr = H_hr // factor
+        W_lr = W_hr // factor
+        
+        # Get cos(lat) weights
+        cos_weights = self._get_cos_weights(lat_hr, field_hr.device)  # [H_hr, 1]
+        # Reshape for block processing: [B, C, H_lr, factor, W_lr, factor]
+        field_blocks = field_hr.view(B, C, H_lr, factor, W_lr, factor)
+        
+        # Reshape weights to match: [1, 1, H_lr, factor, 1, 1]
+        weights_blocks = cos_weights.view(1, 1, H_lr, factor, 1, 1)
+        
+        # Weighted sum over the block dimensions (3 and 5)
+        weighted_sum = (field_blocks * weights_blocks).sum(dim=(3, 5))  # [B, C, H_lr, W_lr]
+        weight_sum = weights_blocks.sum(dim=(3, 5))  # [1, 1, H_lr, 1]
+        
+        # Account for longitude dimension (factor points per LR cell)
+        weight_sum = weight_sum * factor  # Total weight per LR cell
+        
+        # Normalize
+        coarsened = weighted_sum / weight_sum
+        
+        return coarsened
 
     def _denormalize_and_reverse_log(
         self, 
         normalized_logpr: torch.Tensor,
         mean: float,
-        std: float
+        std: float,
+        detach: bool = False  # CHANGE 1: Add option to detach for non-gradient paths
     ) -> torch.Tensor:
         """
-        Denormalize log precipitation and reverse the log transformation.
-        
-        Parameters
-        ----------
-        normalized_logpr: torch.Tensor
-            Normalized log precipitation values
-        mean: float
-            Mean used for normalization
-        std: float
-            Standard deviation used for normalization
-            
-        Returns
-        -------
-        torch.Tensor
-            Precipitation values in physical units
+        OPTIMIZATION: Added detach option to avoid building computation graph
+        for tensors that don't need gradients (target values).
         """
-        # Denormalize: logpr = normalized_logpr * std + mean
-        logpr = normalized_logpr * std + mean
+        # CHANGE 2: Use in-place operations to reduce memory
+        if detach:
+            # For target (no gradients needed) - detach first
+            logpr = normalized_logpr.detach().mul(std).add_(mean)
+        else:
+            # For prediction (needs gradients) - non-in-place to preserve graph
+            logpr = normalized_logpr * std + mean
         
-        # Reverse log transformation: pr = clip(exp(logpr) - 1e-5, 0, None)
-        pr = torch.clamp(torch.exp(logpr) - 1e-5, min=0.0)
+        # CHANGE 3: Combined exp and subtraction, then clamp in-place
+        pr = torch.exp(logpr) -1e-5
+        # pr = torch.clamp(pr,min=self.physical_loss_epsilon) # avoids calculating loss on no-precipitating cells
+        
+        # CHANGE 4: Delete intermediate to free memory
+        del logpr
         
         return pr
+    
+    def _calculate_divergence(
+        self,
+        u: torch.Tensor,
+        v: torch.Tensor,
+        dx=0.5,
+        dy=0.5
+    )-> torch.Tensor:
+        """
+        Divergence 2D winds
+        u, v: (B, 1, H, W) wind components
+        TO DO: add denormalization to calculate div in physical space
+        """
+        # dv_dy = u[:, :, :, 1:] - u[:, :, :, :-1]
+        # du_dx = v[:, :, 1:, :] - v[:, :, :-1, :]
+        
+        # # Trim to same size
+        # divergence = du_dx[:, :, :-1, :] + dv_dy[:, :, :, :-1]
+        # Central difference for interior points:
+        div_vas = (v[:,:,2:, 1:-1] - v[:,:,:-2, 1:-1]) /(2*dy)
+        div_uas = (u[:,:,1:-1, 2:] - u[:,:,1:-1, :-2]) /(2*dx)
 
-    def _compute_physical_loss(
-        self, 
-        x_low: torch.Tensor, 
-        D_x_t: torch.Tensor
+        # Combine the two to get the total divergence:
+        divergence = div_uas + div_vas
+        # possibly add padding because central differences remove border cells
+        return divergence
+    
+    def _compute_conservation_loss(
+        self,
+        pred_coarse: torch.Tensor,
+        target_coarse: torch.Tensor,
+        mode: str = None,
+        mean: float = None,  # For l2 normalization
+        std: float = None,   # For l2 normalization
     ) -> torch.Tensor:
         """
-        Compute physical loss based on precipitation conservation.
-        
-        The loss is computed to have similar magnitude to other losses (O(1))
-        
-        Parameters
-        ----------
-        x_low: torch.Tensor
-            Low resolution input, shape [B, 1, H_low, W_low]
-            Uses INPUT normalization statistics
-        D_x_t: torch.Tensor
-            Denoiser network output (high-res prediction), shape [B, C, H, W]
-            Uses OUTPUT normalization statistics
-            
-        Returns
-        -------
-        torch.Tensor
-            Physical loss (scalar per batch item), normalized to O(1) magnitude
+        Compute conservation loss with different scale-invariant options.
         """
-        # Extract log precipitation channel
-        # logpr_x_low = x_low[:, self.logpr_channel_idx:self.logpr_channel_idx+1, :, :]  # [B, 1, H, W]
-        logpr_D_x_t = D_x_t[:, self.logpr_channel_idx:self.logpr_channel_idx+1, :, :]  # [B, 1, H, W]
-        # Denormalize using DIFFERENT stats for input vs output
-        pr_x_low = self._denormalize_and_reverse_log(
-            x_low, 
-            self.logpr_mean_input, 
-            self.logpr_std_input
-        ).detach()  # [B, 1, H_low, W_low]
-        del x_low  # free graph refs
-
-        pr_D_x_t = self._denormalize_and_reverse_log(
-            logpr_D_x_t, 
-            self.logpr_mean_output, 
-            self.logpr_std_output
-        )  # [B, 1, H, W]
-        del logpr_D_x_t
+        if mode is None:
+            mode = self.conservation_loss_mode
         
-        # Average pool high-res prediction to low-res grid
-        pr_D_x_t_coarse = torch.nn.functional.avg_pool2d(
-            pr_D_x_t, 
-            kernel_size=self.upsample_factor,
-            stride=self.upsample_factor
-        )  # has now shape [B, 1, H_low, W_low]
-        # residual = pr_D_x_t_coarse - pr_x_low  # [B, 1, H_low, W_low]
-        # Compute physical loss based on type
-        if self.physical_loss_type == "relative":
-            # Relative error per grid cell
-            eps = self.physical_loss_epsilon
-            denom = torch.maximum(torch.abs(pr_x_low), torch.tensor(eps))
-            physical_loss_per_cell = (((pr_D_x_t_coarse - pr_x_low) / denom)
-                        .pow(2)).mean(dim=(1,2,3))
-            # relative_error = residual / (torch.abs(pr_x_low) + self.physical_loss_epsilon)
-            # physical_loss_per_cell = (relative_error * 100) ** 2  # [B, 1, H_low, W_low]
-
-            # # Average over all grid cells
-            # physical_loss = physical_loss_per_cell.mean(dim=(1, 2, 3))  # [B]
-            # # physical_loss = torch.clamp(physical_loss, max=1e6)
-            # # ===========================================================================
+        eps = 1e-5
+        
+        if mode == "log":
+            log_pred = torch.log(pred_coarse.clamp(min=eps))
+            log_target = torch.log(target_coarse.detach().clamp(min=eps))
+            loss = F.mse_loss(log_pred, log_target, reduction="none").mean(dim=(1, 2, 3))
             
-            # # Alternative: Use absolute value instead of squaring (more like MAPE)
-            # # physical_loss = torch.abs(relative_error) * 100.0  # [B]
-            
-        elif self.physical_loss_type == "normalized":
-            # Normalize by the mean absolute sum to get O(1) magnitude
-            # Computed as running statistic or use target sum as proxy
-            scale = torch.abs(pr_x_low).mean() + self.physical_loss_epsilon
-            physical_loss_per_cell = (((pr_D_x_t_coarse - pr_x_low) /
-                        (scale))
-                        .pow(2)).mean(dim=(1,2,3))
-        else:  # "absolute"
-            # Raw absolute difference (might be very small!)
-            # Only use this if you're sure the magnitudes are appropriate
-            physical_loss_per_cell = ((pr_D_x_t_coarse - pr_x_low).pow(2)).mean(dim=(1,2,3)) # [B]
+        # ... [keep other modes unchanged] ...
+        
+        elif mode == "l2":
+            # NEW: Normalize to input scale for consistent loss magnitude
+            if mean is not None and std is not None:
+                pred_norm = (pred_coarse - mean) / std
+                target_norm = (target_coarse.detach() - mean) / std
+                loss = F.mse_loss(pred_norm, target_norm, reduction="none").mean(dim=(1, 2, 3))
+                # loss = F.mse_loss(target_norm, pred_norm.detach(), reduction="mean")
+            else:
+                # Fallback to standard MSE
+                loss = F.mse_loss(pred_coarse, target_coarse.detach(), reduction="none").mean(dim=(1, 2, 3))
+        
+        else:
+            raise ValueError(f"Unknown conservation loss mode: {mode}")
+        
+        return loss
+    
+    def _compute_physical_loss_pr(  # Renamed from _compute_physical_loss_logpr
+        self, 
+        x_low: torch.Tensor, 
+        D_x_t: torch.Tensor,
+        lat_hr: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """
+        Calculate conservation loss for precipitation (log or linear space).
+        """
+        # Extract precipitation channel
+        pr_D_x_t_norm = D_x_t.narrow(1, self.logpr_channel_idx, 1)
+        
+        # ===== Transform based on mode =====
+        if self.use_log_precipitation:
+            # Log-space: denormalize and reverse log transform
+            pr_x_low = self._denormalize_and_reverse_log(
+                x_low, 
+                self.logpr_mean_input, 
+                self.logpr_std_input,
+                detach=True
+            )
+            pr_D_x_t = self._denormalize_and_reverse_log(
+                pr_D_x_t_norm, 
+                self.logpr_mean_output, 
+                self.logpr_std_output,
+                detach=False
+            )
+        else:
+            # Linear space: just denormalize
+            pr_x_low = (x_low.detach() * self.logpr_std_input) + self.logpr_mean_input
+            pr_D_x_t = (pr_D_x_t_norm * self.logpr_std_output) + self.logpr_mean_output
+        
+        del x_low, pr_D_x_t_norm
+        
+        # ===== Coarsen prediction =====
+        if lat_hr is not None:
+            pr_D_x_t_coarse = self._cosine_weighted_coarsen(pr_D_x_t, lat_hr)
+        else:
+            pr_D_x_t_coarse = F.avg_pool2d(
+                pr_D_x_t, 
+                kernel_size=self.upsample_factor,
+                stride=self.upsample_factor
+            )
+        del pr_D_x_t
 
-        return physical_loss_per_cell
+        if self.use_log_precipitation:
+            #retransform back in coarse pr in log space
+            pr_D_x_t_coarse = torch.log(pr_D_x_t_coarse + 1e-5)
+            pr_x_low = torch.log(pr_x_low + 1e-5)
+
+        # ===== Compute conservation loss =====
+        physical_loss = self._compute_conservation_loss(
+            pr_D_x_t_coarse, 
+            pr_x_low,
+            mode=self.conservation_loss_mode,
+            mean=self.logpr_mean_input,
+            std=self.logpr_std_input,
+        )
+        
+        del pr_D_x_t_coarse, pr_x_low
+        
+        return physical_loss
+
+    def _compute_physical_loss_hus(
+        self, 
+        x_low: torch.Tensor, 
+        D_x_t: torch.Tensor,
+        lat_hr: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """
+        Calculate conservation loss for specific humidity using cos(lat) weighted coarsening.
+        
+        Args:
+            x_low: Original LR field in normalized space [B, 1, H_low, W_low]
+            D_x_t: Predicted HR field (all channels) [B, C, H, W]
+            lat_hr: 1D latitude array [H] in degrees
+        """
+        # Extract humidity channel from prediction
+        hus_D_x_t = D_x_t.narrow(1, self.hus_channel_idx, 1)  # [B, 1, H, W]
+        
+        # ===== Transform target to physical space =====
+        hus_x_low = (x_low.detach() * self.hus_std_input) + self.hus_mean_input
+        del x_low
+        
+        # ===== Transform prediction to physical space =====
+        hus_D_x_t_phys = (hus_D_x_t * self.hus_std_output) + self.hus_mean_output  # [B, 1, H, W]
+        
+        # ===== Coarsen prediction using cos(lat) weighting =====
+        if lat_hr is not None:
+            hus_D_x_t_coarse = self._cosine_weighted_coarsen(hus_D_x_t_phys, lat_hr)
+        else:
+            hus_D_x_t_coarse = F.avg_pool2d(
+                hus_D_x_t_phys, 
+                kernel_size=self.upsample_factor,
+                stride=self.upsample_factor,
+            )
+        del hus_D_x_t_phys
+        
+        # ===== Compute conservation loss =====
+        # Use 'symmetric' mode for humidity (more stable near small values)
+        physical_loss = self._compute_conservation_loss(
+            hus_D_x_t_coarse, 
+            hus_x_low,
+            mode=self.conservation_loss_mode,  # Best for humidity
+            mean=self.hus_mean_input,
+            std=self.hus_std_input,
+        )
+        
+        del hus_D_x_t_coarse, hus_x_low
+        
+        return physical_loss
 
     def __call__(
         self,
@@ -290,38 +364,13 @@ class PISFMLossConFIG:
         metadata: dict = None,
     ):
         """
-        Calculate the loss corresponding to stochastic flow matching with physical constraint.
-        
-        The physical constraint enforces LOCAL mass conservation: for each low-resolution 
-        grid cell, the average precipitation in its corresponding high-resolution cells
-        should equal the original low-resolution value (before upsampling). This is the 
-        correct constraint for downscaling applications.
-
-        Parameters
-        ----------
-        denoiser_net: torch.nn.Module
-            The denoiser network making the predictions
-        encoder_net: torch.nn.Module
-            The encoder network making the predictions
-        img_clean: torch.Tensor
-            Input images (high resolution) to the neural network.
-        img_lr: torch.Tensor
-            Input images (low resolution, ALREADY UPSAMPLED) to the neural network.
-        metadata: dict, optional
-            Dictionary containing conservation metadata:
-            - 'has_conservation': bool
-            - 'lowres_conservation': torch.Tensor [B, C_cons, H_low, W_low]
-            - 'conservation_var_indices': list of int
-            
-        Returns
-        -------
-        Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-            A tuple of three tensors: (sfm_loss, encoder_loss, physical_loss)
-            All are unweighted losses for use with ConFIG.
-            Physical loss checks local mass conservation per grid cell using
-            the original low-res field (not upsampled).
+        OPTIMIZATIONS:
+        1. Reuse variables instead of creating new ones
+        2. Delete intermediates immediately
+        3. Use narrow/views instead of copies
+        4. Detach where gradients not needed
         """
-        # Get sigma_max from denoiser network
+        # Get sigma_max
         if isinstance(denoiser_net, torch.nn.parallel.DistributedDataParallel):
             sigma_max_per_channel = denoiser_net.module.get_sigma_max().to(
                 device=img_clean.device
@@ -344,17 +393,21 @@ class PISFMLossConFIG:
                 torch.tensor(self.sigma_min, device=img_clean.device),
             )[0]
 
-        # Sample noise level uniformly
+        # Sample noise level
         rnd_uniform = torch.rand([img_clean.shape[0], 1, 1, 1], device=img_clean.device)
         sampled_sigma = rnd_uniform * sigma_max
+        del rnd_uniform  # CHANGE 13: Free immediately
+        
         weight = (sampled_sigma**2 + self.sigma_data**2) / (
             sampled_sigma * self.sigma_data
         ) ** 2
 
-        # Prepare data
+        # CHANGE 14: Use cat with out parameter if possible, or delete x_tot after use
         x_tot = torch.cat((img_clean, img_lr), dim=1)
-        x_1 = x_tot[:, : img_clean.shape[1], :, :]  # target (high-res)
-        x_low = x_tot[:, img_clean.shape[1] :, :, :]  # low-res input (upsampled)
+        
+        # CHANGE 15: Use narrow instead of slicing to create views (no copy)
+        x_1 = x_tot.narrow(1, 0, img_clean.shape[1])  # target (high-res)
+        x_low = x_tot.narrow(1, img_clean.shape[1], img_lr.shape[1])  # low-res input
 
         # Encode low resolution data
         if isinstance(encoder_net, SongUNetPosEmbd) or (
@@ -370,6 +423,7 @@ class PISFMLossConFIG:
 
         # Create noisy interpolation
         x_t = ((1 - time) * x_0) + (time * x_1)
+        
         if not isinstance(self.sigma_min, float) and len(self.sigma_min) > 1:
             sigma_t = (
                 sigma_max_per_channel.unsqueeze(0).unsqueeze(2).unsqueeze(2)
@@ -377,7 +431,11 @@ class PISFMLossConFIG:
             )
         else:
             sigma_t = sampled_sigma
-        x_t_noisy = x_t + torch.randn_like(x_0) * sigma_t
+            
+        # CHANGE 16: Generate noise and add in-place if possible
+        noise = torch.randn_like(x_0)
+        x_t_noisy = x_t.add(noise * sigma_t)
+        del noise, x_t  # CHANGE 17: Free intermediates
 
         # Denoiser prediction
         D_x_t = denoiser_net(
@@ -385,13 +443,19 @@ class PISFMLossConFIG:
             sigma=sampled_sigma,
             condition=x_low,
         )
+        
+        # CHANGE 18: Delete x_t_noisy after prediction
+        del x_t_noisy
 
-        # Time weighting function
-        def time_weight(t):
-            return 1
+        # Time weighting function (inlined to avoid function call overhead)
+        # def time_weight(t): return 1
 
-        # Compute SFM loss
-        sfm_loss = (weight * ((time_weight(time) * (D_x_t - x_1)) ** 2)).mean(dim=(1,2,3))
+        # CHANGE 19: Compute SFM loss and reduce immediately
+        # Single-pass: weight * ((D_x_t - x_1)^2).mean
+        sfm_loss = (weight * ((D_x_t - x_1) ** 2)).mean(dim=(1,2,3))
+        
+        # CHANGE 20: Delete weight after use
+        del weight
 
         # Compute encoder loss
         if self.encoder_loss_type == "l1":
@@ -399,20 +463,52 @@ class PISFMLossConFIG:
         elif self.encoder_loss_type == "l2":
             encoder_loss = F.mse_loss(x_1, x_0, reduction="none").mean(dim=(1,2,3))
         elif self.encoder_loss_type is None:
-            encoder_loss = torch.zeros_like(sfm_loss).mean(dim=(1,2,3))
+            encoder_loss = torch.zeros_like(sfm_loss)
         
-        # Compute physical loss (precipitation conservation)
-        # Use ORIGINAL low-res field from metadata (not the upsampled img_lr)
-        if isinstance(metadata, dict) and 'lowres_conservation' in metadata and 'conservation_var_indices' in metadata:
-            self.logpr_channel_idx = metadata['conservation_var_indices'][0][0].item() # Note: only handles one variable so far because we use slice
-            x_low_original = metadata['lowres_conservation']  # [B, C_cons, H_low, W_low]
-            x_low_original = x_low_original.to(D_x_t.device)
-            physical_loss = self._compute_physical_loss(x_low_original, D_x_t)  # [B]
+        # The higher sampled_sigma the less physics conservation is penalized
+        physics_weight = (1 - sampled_sigma.squeeze() / sigma_max)
+        # Get latitude from metadata
+        lat_hr = None
+        if isinstance(metadata, dict) and 'lat_hr' in metadata:
+            lat_hr_data = metadata['lat_hr']
+            # Convert to tensor if needed
+            if isinstance(lat_hr_data, torch.Tensor):
+                lat_hr = lat_hr_data.to(device=D_x_t.device, dtype=D_x_t.dtype)
+            else:
+                lat_hr = torch.tensor(lat_hr_data, device=D_x_t.device, dtype=D_x_t.dtype)
+            # Handle batched lat_hr: take first sample since it's the same for all
+            if lat_hr.dim() > 1:
+                lat_hr = lat_hr[0]  # [B, H_hr] -> [H_hr]
+
+        # Precipitation conservation loss
+        if isinstance(metadata, dict) and 'lowres_conservation_logpr' in metadata:
+            self.logpr_channel_idx = metadata['conservation_logpr_index'][0][0].item()
+            x_low_original = metadata['lowres_conservation_logpr'].to(D_x_t.device)
+            physical_loss_pr = self._compute_physical_loss_pr(x_low_original, D_x_t, lat_hr)*physics_weight
+            del x_low_original
+        elif isinstance(metadata, dict) and 'lowres_conservation_pr' in metadata:
+            self.logpr_channel_idx = metadata['conservation_pr_index'][0][0].item()
+            x_low_original = metadata['lowres_conservation_pr'].to(D_x_t.device)
+            physical_loss_pr = self._compute_physical_loss_pr(x_low_original, D_x_t, lat_hr)*physics_weight
+            del x_low_original
         else:
-            # Fallback: no conservation constraint if metadata not provided
-            physical_loss = torch.zeros(sfm_loss.size(), device=D_x_t.device)
+            physical_loss_pr = torch.zeros(sfm_loss.size(), device=D_x_t.device)
+        
+        # Specific humidity conservation loss
+        if isinstance(metadata, dict) and 'lowres_conservation_hus_sfc' in metadata:
+            self.hus_channel_idx = metadata['conservation_hus_sfc_index'][0][0].item()
+            x_low_original = metadata['lowres_conservation_hus_sfc'].to(D_x_t.device)
+            physical_loss_hus = self._compute_physical_loss_hus(x_low_original, D_x_t, lat_hr)*physics_weight
+            del x_low_original
+        else:
+            physical_loss_hus = torch.zeros(sfm_loss.size(), device=D_x_t.device)    
+        # physical_loss = 0.5*physical_loss_pr +  0.5*physical_loss_hus # + 0.15*physical_loss_wind
+        #physical_loss = physical_loss_hus + physical_loss_pr
+        # CHANGE 23: Delete D_x_t after computing physical loss
+        del D_x_t
+        
         # Return unweighted losses for ConFIG
-        return sfm_loss, encoder_loss, physical_loss
+        return sfm_loss, encoder_loss, physical_loss_pr, physical_loss_hus
 
 class SFMLossConFIG:
     """

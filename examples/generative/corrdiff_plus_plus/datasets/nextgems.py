@@ -76,7 +76,8 @@ class NEXTGEMSDataset(DownscalingDataset):
         with xr.open_dataset(data_path) as ds:
             self.times = np.array(ds["time"])
             self.coords = np.array(ds["coord"])
-
+        if "y_hr" in ds:
+            self.lat_hr = np.array(ds["y_hr"])
         self.img_shape = self.output.shape[-2:]
         self.upsample_factor = self.output.shape[-1] // self.input.shape[-1]
 
@@ -145,10 +146,10 @@ class NEXTGEMSDataset(DownscalingDataset):
             
             # Create metadata dictionary
             metadata = {
-                'has_conservation': True,
-                'lowres_conservation': x_lowres_conservation,  # [C_cons, H_low, W_low]
-                'conservation_var_indices': self._get_conservation_indices(),  # Which channels in input/output
-            }
+                'has_conservation': True,'lat_hr': self.lat_hr,}
+            for i in range(len(self.conservation_var_names)):
+                metadata['lowres_conservation_'+self.conservation_var_names[i]] = x_lowres_conservation[i:i+1,...]
+                metadata['conservation_'+self.conservation_var_names[i]+"_index"] = [self._get_conservation_indices()[i]]
         else:
             metadata = {'has_conservation': False}
         

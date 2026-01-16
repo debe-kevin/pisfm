@@ -21,7 +21,7 @@ import torch
 from physicsnemo.utils.generative import InfiniteSampler
 from physicsnemo.distributed import DistributedManager
 
-from . import base, nextgems
+from . import base, nextgems, nextgems_generate
 
 
 # this maps all known dataset types to the corresponding init function
@@ -29,6 +29,7 @@ known_datasets = {
     #"cwb": cwb.get_zarr_dataset,
     # "hrrr_mini": hrrrmini.HRRRMiniDataset,
     "nextgems": nextgems.NEXTGEMSDataset,
+    "nextgems_generate": nextgems_generate.NEXTGEMSDataset
 }
 
 def init_train_valid_datasets_from_config(

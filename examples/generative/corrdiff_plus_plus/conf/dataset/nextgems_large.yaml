@@ -18,7 +18,7 @@ type: nextgems
 data_path: /data/nextgems/NEXTGEMS_train_large.nc
 stats_path: /data/nextgems/stats_train_large.json
 input_variables: [
-  'tas','uas','vas','logpr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
+  'tas','uas','vas','pr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
   'ta850','ta700','ta500','ta300','ta200',
   'ua850','ua700','ua500','ua300','ua200',
   'va850','va700','va500','va300','va200',
@@ -28,11 +28,11 @@ input_variables: [
   'air_pressure850',
   #'air_pressure700','air_pressure500','air_pressure300','air_pressure200', basically constant
   ]
-output_variables: ["uas","vas","tas","logpr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres pr
+output_variables: ["uas","vas","tas","pr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres pr
 invariant_variables: ["elev_mean","lsm_mean"]
-conservation_variables: ["logpr"] #variables on which are physical residuals are calculated (conservation)
+conservation_variables: ["pr","hus_sfc"] #["logpr","hus_sfc"] #variables on which are physical residuals are calculated (conservation)
 in_channels: [
-  'tas','uas','vas','logpr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
+  'tas','uas','vas','pr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
   'ta850','ta700','ta500','ta300','ta200',
   'ua850','ua700','ua500','ua300','ua200',
   'va850','va700','va500','va300','va200',
@@ -42,7 +42,7 @@ in_channels: [
   'air_pressure850', "elev_mean","lsm_mean"
   #'air_pressure700','air_pressure500','air_pressure300','air_pressure200', basically constant
   ]
-out_channels: ["uas","vas","tas","logpr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres
+out_channels: ["uas","vas","tas","pr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres
 img_shape_x: 320
 img_shape_y: 320
 add_grid: true

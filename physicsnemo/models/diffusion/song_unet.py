@@ -505,7 +505,7 @@ class SongUNetPosEmbd(SongUNet):
         decoder_type: str = "standard",
         resample_filter: List[int] = [1, 1],
         gridtype: str = "sinusoidal",
-        N_grid_channels: int = 4,
+        N_grid_channels: int = 0,
         checkpoint_level: int = 0,
     ):
         super().__init__(
