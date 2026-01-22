@@ -17,7 +17,7 @@ from physicsnemo.metrics.diffusion import (
     SFMLoss,
     SFMLossConFIG,
     SFMEncoderLoss,
-    PISFMLossConFIG,
+    PISFMLoss, PISFMLossCC
 )
 from physicsnemo.launch.utils import load_checkpoint, save_checkpoint
 from datasets.dataset import init_train_valid_datasets_from_config
@@ -214,42 +214,82 @@ def main(cfg: DictConfig) -> None:
         loss_fn = SFMEncoderLoss(encoder_loss_type=cfg.model.encoder_loss_type)
         
     elif cfg.model.name == "pi_sfm":
-        # Load statistics for physical loss
+        # Load statistics for physical losses
         with open(dataset_cfg.get("stats_path", "."), "r") as f:
             stats = json.load(f)
-        if not cfg.model.get("use_log_precipitation", "False"):
-            logpr_mean_input = stats["input"]["pr"]["mean"]
-            logpr_std_input = stats["input"]["pr"]["std"]
-            logpr_mean_output = stats["output"]["pr"]["mean"]
-            logpr_std_output = stats["output"]["pr"]["std"]
+
+        # Precipitation
+        if not cfg.model.get("use_log_precipitation", False):
+            pr_mean_input = stats["input"]["pr"]["mean"]
+            pr_std_input = stats["input"]["pr"]["std"]
+            pr_mean_output = stats["output"]["pr"]["mean"]
+            pr_std_output = stats["output"]["pr"]["std"]
         else:
-            logpr_mean_input = stats["input"]["logpr"]["mean"]
-            logpr_std_input = stats["input"]["logpr"]["std"]
-            logpr_mean_output = stats["output"]["logpr"]["mean"]
-            logpr_std_output = stats["output"]["logpr"]["std"]
+            pr_mean_input = stats["input"]["logpr"]["mean"]
+            pr_std_input = stats["input"]["logpr"]["std"]
+            pr_mean_output = stats["output"]["logpr"]["mean"]
+            pr_std_output = stats["output"]["logpr"]["std"]
+
+        # Humidity
         hus_mean_input = stats["input"]["hus_sfc"]["mean"]
         hus_std_input = stats["input"]["hus_sfc"]["std"]
         hus_mean_output = stats["output"]["hus_sfc"]["mean"]
         hus_std_output = stats["output"]["hus_sfc"]["std"]
+
+        # # Temperature (for supersaturation)
+        # tas_mean_output = stats["output"]["tas"]["mean"]
+        # tas_std_output = stats["output"]["tas"]["std"]
+
+        # # Surface pressure (for supersaturation)
+        # ps_mean_output = stats["output"]["pres_sfc"]["mean"]
+        # ps_std_output = stats["output"]["pres_sfc"]["std"]
+        # ps_units = cfg.model.get("ps_units", "Pa")
+
         upsample_factor = dataset.upsample_factor
-        # Always use PISFMLossConFIG (returns separate losses)
+        # Always use PISFMLoss (returns separate losses)
         # Works for both standard and ConFIG modes
-        loss_fn = PISFMLossConFIG(
+        # loss_fn = PISFMLossCC(
+        #             encoder_loss_type=cfg.model.encoder_loss_type,
+        #             # Precipitation
+        #             pr_mean_input=pr_mean_input,
+        #             pr_std_input=pr_std_input,
+        #             pr_mean_output=pr_mean_output,
+        #             pr_std_output=pr_std_output,
+        #             # Humidity
+        #             hus_mean_input=hus_mean_input,
+        #             hus_std_input=hus_std_input,
+        #             hus_mean_output=hus_mean_output,
+        #             hus_std_output=hus_std_output,
+        #             # Temperature & Pressure (for supersaturation)
+        #             tas_mean_output=tas_mean_output,
+        #             tas_std_output=tas_std_output,
+        #             ps_mean_output=ps_mean_output,
+        #             ps_std_output=ps_std_output,
+        #             ps_units=ps_units,
+        #             # Model config
+        #             upsample_factor=upsample_factor,
+        #             use_log_precipitation=cfg.model.get("use_log_precipitation", False),
+        #             sigma_min=cfg.model.sigma_min,
+        #             conservation_loss_mode=cfg.model.get("conservation_loss_mode", "l2"),
+        #             # Supersaturation
+        #             supersaturation_margin=cfg.model.get("supersaturation_margin", 0.01),
+        #             enable_supersaturation_loss=cfg.model.get("enable_supersaturation_loss", True),
+        #         )
+        loss_fn = PISFMLoss(
             encoder_loss_type=cfg.model.encoder_loss_type,
-            logpr_mean_input=logpr_mean_input,
-            logpr_std_input=logpr_std_input,
-            logpr_mean_output=logpr_mean_output,
-            logpr_std_output=logpr_std_output,
+            pr_mean_input=pr_mean_input,
+            pr_std_input=pr_std_input,
+            pr_mean_output=pr_mean_output,
+            pr_std_output=pr_std_output,
             hus_mean_input=hus_mean_input,
             hus_std_input=hus_std_input,
             hus_mean_output=hus_mean_output,
             hus_std_output=hus_std_output,
             upsample_factor=upsample_factor,
-            # physical_loss_type=cfg.model.get("physical_loss_type", "l2"),
             # divergence_penalty=cfg.model.get("divergence_penalty", False),
             use_log_precipitation=cfg.model.get("use_log_precipitation", "False"),
             sigma_min=cfg.model.sigma_min,
-            conservation_loss_mode=cfg.model.get("conservation_loss_mode", "log"),
+            conservation_loss_mode=cfg.model.get("conservation_loss_mode", "l2"),
         )
         loss_fn_encoder = SFMEncoderLoss(encoder_loss_type="l2")
     else:
@@ -381,7 +421,14 @@ def main(cfg: DictConfig) -> None:
             with torch.autocast("cuda", dtype=amp_dtype, enabled=enable_amp):
                 # Compute losses based on model type
                 if cfg.model.name == "pi_sfm":
-                    loss_fm, loss_enc, loss_phys_pr, loss_phys_hus = loss_fn(
+                    # loss_fm, loss_enc, loss_phys_pr, loss_phys_hus = loss_fn(
+                    #     denoiser_net=ddp_denoiser_net,
+                    #     encoder_net=encoder_net,
+                    #     img_clean=img_clean,
+                    #     img_lr=img_lr,
+                    #     metadata=metadata
+                    # )
+                    (loss_fm, loss_enc, loss_phys_pr, loss_phys_hus) = loss_fn(
                         denoiser_net=ddp_denoiser_net,
                         encoder_net=encoder_net,
                         img_clean=img_clean,
@@ -398,8 +445,8 @@ def main(cfg: DictConfig) -> None:
                         # Print the three losses and the current image number (cur_img)
                         logger0.success(f"Physical loss = {loss_phys.item()}, "
                                         f"PR loss = {loss_phys_pr.item()}, "
-                                        f"HUSS loss = {loss_phys_hus.item()}, "
-                                        f"FM loss = {loss_fm.item()}, "
+                                        f"HUS loss = {loss_phys_hus.item()}, "
+                                        f"SFM loss = {loss_fm.item()}, "
                                         f"Encoder loss = {loss_enc.item()}, "
                                         f"Current image number = {cur_nimg}, {batch_size_per_gpu}")
                     # Check physical loss warm-up

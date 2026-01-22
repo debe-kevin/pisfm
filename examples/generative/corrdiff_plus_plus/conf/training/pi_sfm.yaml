@@ -16,7 +16,7 @@
 # Hyperparameters
 
 hp:
-    training_duration: 1000000
+    training_duration: 2000000
     # Training duration based on the number of processed samples
     use_config: true
     #Enables ConFIG (gradient surgery) with True, if False standard gradient calculation is used

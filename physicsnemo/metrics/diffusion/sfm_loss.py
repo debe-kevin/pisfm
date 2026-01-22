@@ -22,28 +22,677 @@ import torch.nn.functional as F
 
 from physicsnemo.models.diffusion import SongUNetPosEmbd
 
+"""
+Physics-Informed Stochastic Flow Matching Loss with Thermodynamic Constraints
 
-class PISFMLossConFIG:
+This module extends the PI-SFM loss with:
+1. Precipitation conservation loss
+2. Specific humidity conservation loss  
+3. Supersaturation constraint: q <= q_sat(T, P)
+
+Uses predicted surface pressure field for accurate saturation calculations.
+
+References:
+- Clausius-Clapeyron: August-Roche-Magnus approximation (Bolton, 1980)
+"""
+
+from typing import List, Union
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from physicsnemo.models.diffusion import SongUNetPosEmbd
+
+
+class PISFMLossCC:
+    """
+    Physics-Informed Stochastic Flow Matching Loss with ConFIG gradient surgery.
+    
+    Includes:
+    - Flow matching loss (SFM)
+    - Encoder reconstruction loss
+    - Precipitation conservation loss
+    - Specific humidity conservation loss
+    - Supersaturation constraint (thermodynamic)
+    """
+    
     def __init__(
         self,
         encoder_loss_type: str = "l2",
-        logpr_mean_input: float = None,
-        logpr_std_input: float = None,
-        logpr_mean_output: float = None,
-        logpr_std_output: float = None,
+        # Precipitation statistics
+        pr_mean_input: float = None,
+        pr_std_input: float = None,
+        pr_mean_output: float = None,
+        pr_std_output: float = None,
+        # Specific humidity statistics
+        hus_mean_input: float = None,
+        hus_std_input: float = None,
+        hus_mean_output: float = None,
+        hus_std_output: float = None,
+        # Temperature statistics (for supersaturation)
+        tas_mean_output: float = None,
+        tas_std_output: float = None,
+        # Surface pressure statistics (for supersaturation)
+        ps_mean_output: float = None,
+        ps_std_output: float = None,
+        ps_units: str = "Pa",  # "Pa" or "hPa"
+        # Model configuration
+        upsample_factor: int = None,
+        divergence_penalty: bool = False,
+        sigma_min: Union[List[float], float] = 0.002,
+        sigma_data: float = 0.5,
+        # Precipitation mode
+        use_log_precipitation: bool = True,
+        conservation_loss_mode: str = "log",
+        # Supersaturation constraint parameters
+        supersaturation_margin: float = 0.01,
+        enable_supersaturation_loss: bool = True,
+    ):
+        """
+        Initialize the PI-SFM loss function.
+        
+        Args:
+            encoder_loss_type: Type of encoder loss ('l1', 'l2', or None)
+            pr_mean_input/std_input: Input precipitation normalization stats
+            pr_mean_output/std_output: Output precipitation normalization stats
+            hus_mean_input/std_input: Input humidity normalization stats
+            hus_mean_output/std_output: Output humidity normalization stats
+            tas_mean_output/std_output: Output temperature normalization stats [K]
+            ps_mean_output/std_output: Output surface pressure normalization stats
+            ps_units: Units of pressure field ("Pa" or "hPa")
+            upsample_factor: Spatial upsampling factor (LR to HR)
+            sigma_min: Minimum noise level
+            sigma_data: Data standard deviation for weighting
+            use_log_precipitation: Whether precipitation is in log space
+            conservation_loss_mode: Mode for conservation loss ('log', 'l2', etc.)
+            supersaturation_margin: Allowed margin above saturation (0 = strict)
+            enable_supersaturation_loss: Whether to compute supersaturation loss
+        """
+        self.use_log_precipitation = use_log_precipitation
+        self.encoder_loss_type = encoder_loss_type
+        self.sigma_min = sigma_min
+        self.sigma_data = sigma_data
+        self.divergence_penalty = divergence_penalty
+
+        if encoder_loss_type not in ["l1", "l2", None]:
+            raise ValueError(
+                f"encoder_loss_type should be one of ['l1', 'l2', None] not {encoder_loss_type}"
+            )
+        
+        self.conservation_loss_mode = conservation_loss_mode
+
+        if conservation_loss_mode not in ["log", "symmetric", "relative", "l2"]:
+            raise ValueError(
+                f"conservation_loss_mode should be one of "
+                f"['log', 'symmetric', 'relative', 'l2'] not {conservation_loss_mode}"
+            )
+        
+        # Validate required statistics for conservation losses
+        if any(x is None for x in [pr_mean_input, pr_std_input, 
+                                   pr_mean_output, pr_std_output, 
+                                   hus_mean_input, hus_mean_output, 
+                                   hus_std_input, hus_std_output]):
+            raise ValueError(
+                "All precipitation and humidity statistics must be provided"
+            )
+        
+        if upsample_factor is None:
+            raise ValueError("upsample_factor must be provided")
+        
+        # Store normalization statistics
+        self.pr_mean_input = pr_mean_input
+        self.pr_std_input = pr_std_input
+        self.pr_mean_output = pr_mean_output
+        self.pr_std_output = pr_std_output
+        self.hus_mean_input = hus_mean_input
+        self.hus_mean_output = hus_mean_output
+        self.hus_std_input = hus_std_input
+        self.hus_std_output = hus_std_output
+        self.tas_mean_output = tas_mean_output
+        self.tas_std_output = tas_std_output
+        self.ps_mean_output = ps_mean_output
+        self.ps_std_output = ps_std_output
+        self.ps_units = ps_units
+        self.upsample_factor = upsample_factor
+        
+        # Supersaturation constraint parameters
+        self.supersaturation_margin = supersaturation_margin
+        self.enable_supersaturation_loss = enable_supersaturation_loss
+        
+        # Validate supersaturation requirements
+        if enable_supersaturation_loss:
+            if tas_mean_output is None or tas_std_output is None:
+                raise ValueError(
+                    "Temperature statistics (tas_mean_output, tas_std_output) "
+                    "required for supersaturation constraint"
+                )
+            if ps_mean_output is None or ps_std_output is None:
+                raise ValueError(
+                    "Pressure statistics (ps_mean_output, ps_std_output) "
+                    "required for supersaturation constraint"
+                )
+        
+        # Channel indices (set dynamically from metadata)
+        self.pr_channel_idx = None
+        self.hus_channel_idx = None
+        self.tas_channel_idx = None
+        self.ps_channel_idx = None
+
+    # =========================================================================
+    #                     SUPERSATURATION CONSTRAINT
+    # =========================================================================
+    
+    def _compute_saturation_vapor_pressure(
+        self,
+        temperature_K: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute saturation vapor pressure over liquid water.
+        
+        Uses the improved Magnus formula (Alduchov and Eskridge, 1996),
+        accurate to within 0.1% for T in [-40°C, +50°C].
+        
+        Saturation is computed with respect to liquid water at all 
+        temperatures, consistent with WMO convention for surface 
+        humidity observations and reanalysis products.
+        
+        Args:
+            temperature_K: Temperature in Kelvin [B, 1, H, W]
+            
+        Returns:
+            Saturation vapor pressure in hPa [B, 1, H, W]
+            
+        Reference:
+            Alduchov, O.A. and Eskridge, R.E. (1996). Improved Magnus Form 
+            Approximation of Saturation Vapor Pressure. J. Appl. Meteor., 
+            35(4), 601-609.
+        """
+        # Convert to Celsius
+        T_C = temperature_K - 273.15
+        
+        # Clamp to valid range for Magnus formula
+        T_C = torch.clamp(T_C, min=-40.0, max=50.0)
+        
+        # Improved Magnus formula (Alduchov & Eskridge, 1996)
+        # Saturation over liquid water
+        e_sat = 6.1094 * torch.exp(17.625 * T_C / (T_C + 243.04))
+        
+        return e_sat
+    
+    def _compute_saturation_specific_humidity(
+        self,
+        temperature_K: torch.Tensor,
+        pressure_hPa: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute saturation specific humidity from temperature and pressure.
+        
+        q_sat = ε * e_s / (P - (1 - ε) * e_s)
+        
+        where ε = R_d / R_v ≈ 0.622
+        
+        Args:
+            temperature_K: Temperature in Kelvin [B, 1, H, W]
+            pressure_hPa: Pressure in hPa [B, 1, H, W]
+            
+        Returns:
+            Saturation specific humidity in kg/kg [B, 1, H, W]
+        """
+        epsilon = 0.622  # R_d / R_v ratio of molar masses of vapor and dry air
+        
+        # Saturation vapor pressure [hPa]
+        e_sat = self._compute_saturation_vapor_pressure(temperature_K)
+        
+        # Ensure P > e_sat for numerical stability
+        pressure_safe = torch.clamp(pressure_hPa, min=e_sat + 1.0)
+        
+        # q_sat = ε * e_s / (P - (1-ε) * e_s)
+        denominator = pressure_safe - (1 - epsilon) * e_sat
+        denominator = torch.clamp(denominator, min=1.0)
+        
+        q_sat = epsilon * e_sat / denominator
+        
+        # Clamp to physical range [0, ~0.04 kg/kg]
+        q_sat = torch.clamp(q_sat, min=0.0, max=0.1)
+        
+        return q_sat
+    
+    def _denormalize_pressure_to_hPa(
+        self,
+        pressure_norm: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Denormalize pressure field and convert to hPa.
+        
+        Args:
+            pressure_norm: Normalized pressure field [B, 1, H, W]
+            
+        Returns:
+            Pressure in hPa [B, 1, H, W]
+        """
+        pressure_phys = (pressure_norm * self.ps_std_output) + self.ps_mean_output
+        
+        if self.ps_units == "Pa":
+            pressure_hPa = pressure_phys / 100.0
+        elif self.ps_units == "hPa":
+            pressure_hPa = pressure_phys
+        else:
+            raise ValueError(f"Unknown pressure units: {self.ps_units}")
+        
+        # Clamp to reasonable range [300, 1100] hPa
+        pressure_hPa = torch.clamp(pressure_hPa, min=300.0, max=1100.0)
+        
+        return pressure_hPa
+    
+    def _compute_supersaturation_loss(
+        self,
+        D_x_t: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute supersaturation penalty loss.
+        
+        Penalizes predictions where q > q_sat(T, P):
+            L = mean(max(0, (q - q_sat) / q_sat)^2)
+        
+        Args:
+            D_x_t: Denoiser prediction [B, C, H, W]
+            
+        Returns:
+            Supersaturation loss per sample [B]
+        """
+        # Extract channels
+        hus_pred_norm = D_x_t.narrow(1, self.hus_channel_idx, 1)
+        tas_pred_norm = D_x_t.narrow(1, self.tas_channel_idx, 1)
+        ps_pred_norm = D_x_t.narrow(1, self.ps_channel_idx, 1)
+        
+        # Denormalize to physical units
+        # hus_phys = (hus_pred_norm * self.hus_std_output) + self.hus_mean_output  # kg/kg
+        tas_phys = (tas_pred_norm * self.tas_std_output) + self.tas_mean_output  # K
+        ps_hPa = self._denormalize_pressure_to_hPa(ps_pred_norm)  # hPa
+        
+        # Compute saturation specific humidity
+        q_sat_phys = self._compute_saturation_specific_humidity(tas_phys, ps_hPa)  # kg/kg
+        # Apply relative margin for formula uncertainty (~1%)
+        q_sat_phys = q_sat_phys * (1.0 + self.supersaturation_margin)
+        # Transform q_sat to normalized space (same as hus_pred_norm)
+        q_sat_norm = (q_sat_phys - self.hus_mean_output) / self.hus_std_output
+
+        # Supersaturation violation - normalized
+        violation = torch.clamp(hus_pred_norm - q_sat_norm, min=0.0)
+        
+        # Normalize by q_sat for scale-invariance
+        # normalized_violation = violation #/ (q_sat + 1e-10)
+        
+        # MSE loss per sample
+        loss = (violation ** 2).mean(dim=(1, 2, 3))
+        
+        return loss
+
+    # =========================================================================
+    #                     CONSERVATION LOSS HELPERS
+    # =========================================================================
+    
+    def _get_cos_weights(self, lat_hr: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """Compute cos(lat) weights for area-weighted coarsening."""
+        lat_rad = torch.deg2rad(lat_hr.to(device))
+        cos_weights_1d = torch.cos(lat_rad)
+        cos_weights_2d = cos_weights_1d.unsqueeze(1)
+        return cos_weights_2d
+
+    def _cosine_weighted_coarsen(
+        self,
+        field_hr: torch.Tensor,
+        lat_hr: torch.Tensor,
+    ) -> torch.Tensor:
+        """Coarsen high-resolution field using cos(lat) area weighting."""
+        B, C, H_hr, W_hr = field_hr.shape
+        factor = self.upsample_factor
+        H_lr = H_hr // factor
+        W_lr = W_hr // factor
+        
+        cos_weights = self._get_cos_weights(lat_hr, field_hr.device)
+        field_blocks = field_hr.view(B, C, H_lr, factor, W_lr, factor)
+        weights_blocks = cos_weights.view(1, 1, H_lr, factor, 1, 1)
+        
+        weighted_sum = (field_blocks * weights_blocks).sum(dim=(3, 5))
+        weight_sum = weights_blocks.sum(dim=(3, 5)) * factor
+        
+        coarsened = weighted_sum / weight_sum
+        return coarsened
+
+    def _denormalize_and_reverse_log(
+        self, 
+        normalized_logpr: torch.Tensor,
+        mean: float,
+        std: float,
+        detach: bool = False
+    ) -> torch.Tensor:
+        """Denormalize and reverse log transform for precipitation."""
+        if detach:
+            logpr = normalized_logpr.detach().mul(std).add_(mean)
+        else:
+            logpr = normalized_logpr * std + mean
+        
+        pr = torch.exp(logpr) - 1e-5
+        del logpr
+        return pr
+    
+    def _compute_conservation_loss(
+        self,
+        pred_coarse: torch.Tensor,
+        target_coarse: torch.Tensor,
+        mode: str = None,
+        mean: float = None,
+        std: float = None,
+    ) -> torch.Tensor:
+        """Compute conservation loss with scale-invariant options."""
+        if mode is None:
+            mode = self.conservation_loss_mode
+        
+        eps = 1e-5
+        
+        if mode == "log":
+            log_pred = torch.log(pred_coarse.clamp(min=eps))
+            log_target = torch.log(target_coarse.detach().clamp(min=eps))
+            loss = F.mse_loss(log_pred, log_target, reduction="none").mean(dim=(1, 2, 3))
+            
+        elif mode == "l2":
+            if mean is not None and std is not None:
+                pred_norm = (pred_coarse - mean) / std
+                target_norm = (target_coarse.detach() - mean) / std
+                loss = F.mse_loss(pred_norm, target_norm, reduction="none").mean(dim=(1, 2, 3))
+            else:
+                loss = F.mse_loss(
+                    pred_coarse, target_coarse.detach(), reduction="none"
+                ).mean(dim=(1, 2, 3))
+        
+        else:
+            raise ValueError(f"Unknown conservation loss mode: {mode}")
+        
+        return loss
+    
+    def _compute_physical_loss_pr(
+        self, 
+        x_low: torch.Tensor, 
+        D_x_t: torch.Tensor,
+        lat_hr: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """Calculate conservation loss for precipitation."""
+        pr_D_x_t_norm = D_x_t.narrow(1, self.pr_channel_idx, 1)
+        
+        if self.use_log_precipitation:
+            pr_x_low = self._denormalize_and_reverse_log(
+                x_low, self.pr_mean_input, self.pr_std_input, detach=True
+            )
+            pr_D_x_t = self._denormalize_and_reverse_log(
+                pr_D_x_t_norm, self.pr_mean_output, self.pr_std_output, detach=False
+            )
+        else:
+            pr_x_low = (x_low.detach() * self.pr_std_input) + self.pr_mean_input
+            pr_D_x_t = (pr_D_x_t_norm * self.pr_std_output) + self.pr_mean_output
+        
+        del x_low, pr_D_x_t_norm
+        
+        if lat_hr is not None:
+            pr_D_x_t_coarse = self._cosine_weighted_coarsen(pr_D_x_t, lat_hr)
+        else:
+            pr_D_x_t_coarse = F.avg_pool2d(
+                pr_D_x_t, kernel_size=self.upsample_factor, stride=self.upsample_factor
+            )
+        del pr_D_x_t
+
+        if self.use_log_precipitation:
+            pr_D_x_t_coarse = torch.log(pr_D_x_t_coarse + 1e-5)
+            pr_x_low = torch.log(pr_x_low + 1e-5)
+
+        physical_loss = self._compute_conservation_loss(
+            pr_D_x_t_coarse, pr_x_low,
+            mode=self.conservation_loss_mode,
+            mean=self.pr_mean_input, std=self.pr_std_input,
+        )
+        
+        del pr_D_x_t_coarse, pr_x_low
+        return physical_loss
+
+    def _compute_physical_loss_hus(
+        self, 
+        x_low: torch.Tensor, 
+        D_x_t: torch.Tensor,
+        lat_hr: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """Calculate conservation loss for specific humidity."""
+        hus_D_x_t = D_x_t.narrow(1, self.hus_channel_idx, 1)
+        
+        hus_x_low = (x_low.detach() * self.hus_std_input) + self.hus_mean_input
+        del x_low
+        
+        hus_D_x_t_phys = (hus_D_x_t * self.hus_std_output) + self.hus_mean_output
+        
+        if lat_hr is not None:
+            hus_D_x_t_coarse = self._cosine_weighted_coarsen(hus_D_x_t_phys, lat_hr)
+        else:
+            hus_D_x_t_coarse = F.avg_pool2d(
+                hus_D_x_t_phys, kernel_size=self.upsample_factor, stride=self.upsample_factor
+            )
+        del hus_D_x_t_phys
+        
+        physical_loss = self._compute_conservation_loss(
+            hus_D_x_t_coarse, hus_x_low,
+            mode=self.conservation_loss_mode,
+            mean=self.hus_mean_input, std=self.hus_std_input,
+        )
+        
+        del hus_D_x_t_coarse, hus_x_low
+        return physical_loss
+
+    # =========================================================================
+    #                           MAIN CALL METHOD
+    # =========================================================================
+    
+    def __call__(
+        self,
+        denoiser_net: torch.nn.Module,
+        encoder_net: torch.nn.Module,
+        img_clean: torch.Tensor,
+        img_lr: torch.Tensor,
+        metadata: dict = None,
+    ):
+        """
+        Compute all loss components for PI-SFM training.
+        
+        Returns:
+            sfm_loss: Flow matching loss [B]
+            encoder_loss: Encoder reconstruction loss [B]
+            physical_loss_pr: Precipitation conservation loss [B]
+            physical_loss_hus: Humidity conservation loss [B]
+            supersaturation_loss: Supersaturation constraint loss [B]
+        """
+        # Get sigma_max
+        if isinstance(denoiser_net, torch.nn.parallel.DistributedDataParallel):
+            sigma_max_per_channel = denoiser_net.module.get_sigma_max().to(
+                device=img_clean.device
+            )
+        else:
+            sigma_max_per_channel = denoiser_net.get_sigma_max().to(
+                device=img_clean.device
+            )
+
+        # Clamp to min value
+        if not isinstance(self.sigma_min, float) and len(self.sigma_min) > 1:
+            sigma_max_per_channel = torch.maximum(
+                sigma_max_per_channel,
+                torch.tensor(self.sigma_min, device=img_clean.device),
+            )
+            sigma_max = 1.0
+        else:
+            sigma_max = torch.maximum(
+                sigma_max_per_channel,
+                torch.tensor(self.sigma_min, device=img_clean.device),
+            )[0]
+
+        # Sample noise level
+        rnd_uniform = torch.rand([img_clean.shape[0], 1, 1, 1], device=img_clean.device)
+        sampled_sigma = rnd_uniform * sigma_max
+        del rnd_uniform
+        
+        weight = (sampled_sigma**2 + self.sigma_data**2) / (
+            sampled_sigma * self.sigma_data
+        ) ** 2
+
+        x_tot = torch.cat((img_clean, img_lr), dim=1)
+        x_1 = x_tot.narrow(1, 0, img_clean.shape[1])
+        x_low = x_tot.narrow(1, img_clean.shape[1], img_lr.shape[1])
+
+        # Encode low resolution data
+        if isinstance(encoder_net, SongUNetPosEmbd) or (
+            isinstance(encoder_net, nn.parallel.DistributedDataParallel)
+            and isinstance(encoder_net.module, SongUNetPosEmbd)
+        ):
+            x_0 = encoder_net(x_low, noise_labels=torch.tensor([0]), class_labels=None)
+        else:
+            x_0 = encoder_net(x_low)
+
+        # Convert sigma to time
+        time = 1 - sampled_sigma / sigma_max
+
+        # Create noisy interpolation
+        x_t = ((1 - time) * x_0) + (time * x_1)
+        
+        if not isinstance(self.sigma_min, float) and len(self.sigma_min) > 1:
+            sigma_t = (
+                sigma_max_per_channel.unsqueeze(0).unsqueeze(2).unsqueeze(2)
+                * sampled_sigma
+            )
+        else:
+            sigma_t = sampled_sigma
+            
+        noise = torch.randn_like(x_0)
+        x_t_noisy = x_t.add(noise * sigma_t)
+        del noise, x_t
+
+        # Denoiser prediction
+        D_x_t = denoiser_net(
+            x=x_t_noisy,
+            sigma=sampled_sigma,
+            condition=x_low,
+        )
+        del x_t_noisy
+
+        # SFM loss
+        sfm_loss = (weight * ((D_x_t - x_1) ** 2)).mean(dim=(1, 2, 3))
+        del weight
+
+        # Encoder loss
+        if self.encoder_loss_type == "l1":
+            encoder_loss = F.l1_loss(x_1, x_0, reduction="none").mean(dim=(1, 2, 3))
+        elif self.encoder_loss_type == "l2":
+            encoder_loss = F.mse_loss(x_1, x_0, reduction="none").mean(dim=(1, 2, 3))
+        elif self.encoder_loss_type is None:
+            encoder_loss = torch.zeros_like(sfm_loss)
+        
+        # Physics weight: less penalty at high noise
+        physics_weight = (1 - sampled_sigma.squeeze() / sigma_max)
+        
+        # Get latitude from metadata
+        lat_hr = None
+        if isinstance(metadata, dict) and 'lat_hr' in metadata:
+            lat_hr_data = metadata['lat_hr']
+            if isinstance(lat_hr_data, torch.Tensor):
+                lat_hr = lat_hr_data.to(device=D_x_t.device, dtype=D_x_t.dtype)
+            else:
+                lat_hr = torch.tensor(lat_hr_data, device=D_x_t.device, dtype=D_x_t.dtype)
+            if lat_hr.dim() > 1:
+                lat_hr = lat_hr[0]
+
+        # ==================== CONSERVATION LOSSES ====================
+        
+        # Precipitation conservation
+        if isinstance(metadata, dict) and 'lowres_conservation_logpr' in metadata:
+            self.pr_channel_idx = metadata['conservation_logpr_index'][0][0].item()
+            x_low_original = metadata['lowres_conservation_logpr'].to(D_x_t.device)
+            physical_loss_pr = self._compute_physical_loss_pr(
+                x_low_original, D_x_t, lat_hr
+            ) * physics_weight
+            del x_low_original
+        elif isinstance(metadata, dict) and 'lowres_conservation_pr' in metadata:
+            self.pr_channel_idx = metadata['conservation_pr_index'][0][0].item()
+            x_low_original = metadata['lowres_conservation_pr'].to(D_x_t.device)
+            physical_loss_pr = self._compute_physical_loss_pr(
+                x_low_original, D_x_t, lat_hr
+            ) * physics_weight
+            del x_low_original
+        else:
+            physical_loss_pr = torch.zeros(sfm_loss.size(), device=D_x_t.device)
+        
+        # Specific humidity conservation
+        if isinstance(metadata, dict) and 'lowres_conservation_hus_sfc' in metadata:
+            self.hus_channel_idx = metadata['conservation_hus_sfc_index'][0][0].item()
+            x_low_original = metadata['lowres_conservation_hus_sfc'].to(D_x_t.device)
+            physical_loss_hus = self._compute_physical_loss_hus(
+                x_low_original, D_x_t, lat_hr
+            ) * physics_weight
+            del x_low_original
+        else:
+            physical_loss_hus = torch.zeros(sfm_loss.size(), device=D_x_t.device)
+        
+        # ==================== SUPERSATURATION CONSTRAINT ====================
+        
+        # Get channel indices
+        if isinstance(metadata, dict) and 'tas_channel_index' in metadata:
+            self.tas_channel_idx = metadata['tas_channel_index'][0][0].item()
+        elif isinstance(metadata, dict) and 'conservation_tas_index' in metadata:
+            self.tas_channel_idx = metadata['conservation_tas_index'][0][0].item()
+        else:
+            self.tas_channel_idx = None
+        
+        if isinstance(metadata, dict) and 'pres_sfc_channel_index' in metadata:
+            self.ps_channel_idx = metadata['pres_sfc_channel_index'][0][0].item()
+        elif isinstance(metadata, dict) and 'conservation_pres_sfc_index' in metadata:
+            self.ps_channel_idx = metadata['conservation_pres_sfc_index'][0][0].item()
+        else:
+            self.ps_channel_idx = None
+        
+        # Check if all required channels available
+        supersat_channels_available = (
+            self.tas_channel_idx is not None and 
+            self.hus_channel_idx is not None and
+            self.ps_channel_idx is not None
+        )
+        
+        if self.enable_supersaturation_loss and supersat_channels_available:
+            supersaturation_loss = self._compute_supersaturation_loss(D_x_t) * physics_weight
+        else:
+            supersaturation_loss = torch.zeros(sfm_loss.size(), device=D_x_t.device)
+        
+        del D_x_t
+        
+        return (
+            sfm_loss, 
+            encoder_loss, 
+            physical_loss_pr, 
+            physical_loss_hus,
+            supersaturation_loss,
+        )
+
+class PISFMLoss:
+    def __init__(
+        self,
+        encoder_loss_type: str = "l2",
+        pr_mean_input: float = None,
+        pr_std_input: float = None,
+        pr_mean_output: float = None,
+        pr_std_output: float = None,
         hus_mean_input: float = None,
         hus_std_input: float = None,
         hus_mean_output: float = None,
         hus_std_output: float = None,
         upsample_factor: int = None,
-        physical_loss_type: str = "log",  # CHANGED: new default
         divergence_penalty: bool = False,
         sigma_min: Union[List[float], float] = 0.002,
         sigma_data: float = 0.5,
         # NEW PARAMETERS:
         use_log_precipitation: bool = True,
-        conservation_loss_mode: str = "log",  # 'log', 'symmetric', 'hybrid', 'relative', 'l2'
-        hybrid_threshold: float = 1e-3,  # Threshold for hybrid mode
+        conservation_loss_mode: str = "log",  # 'log', 'symmetric', 'relative', 'l2'
     ):
         self.use_log_precipitation = use_log_precipitation
         self.encoder_loss_type = encoder_loss_type
@@ -51,7 +700,6 @@ class PISFMLossConFIG:
         # self.physical_loss_weight = physical_loss_weight
         self.sigma_min = sigma_min
         self.sigma_data = sigma_data
-        self.physical_loss_type = physical_loss_type
         self.divergence_penalty = divergence_penalty
         # self.physical_loss_epsilon = physical_loss_epsilon
 
@@ -62,31 +710,30 @@ class PISFMLossConFIG:
         
         # Store latitude and loss mode
         self.conservation_loss_mode = conservation_loss_mode
-        self.hybrid_threshold = hybrid_threshold
 
         # Validate conservation_loss_mode
-        if conservation_loss_mode not in ["log", "symmetric", "hybrid", "relative", "l2"]:
+        if conservation_loss_mode not in ["log", "symmetric", "relative", "l2"]:
             raise ValueError(
-                f"conservation_loss_mode should be one of ['log', 'symmetric', 'hybrid', 'relative', 'l2'] "
+                f"conservation_loss_mode should be one of ['log', 'symmetric', 'relative', 'l2'] "
                 f"not {conservation_loss_mode}"
             )
         
-        if any(x is None for x in [logpr_mean_input, logpr_std_input, 
-                                     logpr_mean_output, logpr_std_output, hus_mean_input,
+        if any(x is None for x in [pr_mean_input, pr_std_input, 
+                                     pr_mean_output, pr_std_output, hus_mean_input,
                                      hus_mean_output, hus_std_input, hus_std_output]):
             raise ValueError(
-                "logpr_mean_input, logpr_std_input, logpr_mean_output, " \
-                "logpr_std_output and hus_mean_input, hus_mean_output, hus_std_input, " \
+                "pr_mean_input, pr_std_input, pr_mean_output, " \
+                "pr_std_output and hus_mean_input, hus_mean_output, hus_std_input, " \
                 "hus_std_outputmust all be provided for physical loss computation"
             )
         
         if upsample_factor is None:
             raise ValueError("upsample_factor must be provided")
         
-        self.logpr_mean_input = logpr_mean_input
-        self.logpr_std_input = logpr_std_input
-        self.logpr_mean_output = logpr_mean_output
-        self.logpr_std_output = logpr_std_output
+        self.pr_mean_input = pr_mean_input
+        self.pr_std_input = pr_std_input
+        self.pr_mean_output = pr_mean_output
+        self.pr_std_output = pr_std_output
         self.hus_mean_input = hus_mean_input
         self.hus_mean_output = hus_mean_output
         self.hus_std_input = hus_std_input
@@ -253,27 +900,27 @@ class PISFMLossConFIG:
         Calculate conservation loss for precipitation (log or linear space).
         """
         # Extract precipitation channel
-        pr_D_x_t_norm = D_x_t.narrow(1, self.logpr_channel_idx, 1)
+        pr_D_x_t_norm = D_x_t.narrow(1, self.pr_channel_idx, 1)
         
         # ===== Transform based on mode =====
         if self.use_log_precipitation:
             # Log-space: denormalize and reverse log transform
             pr_x_low = self._denormalize_and_reverse_log(
                 x_low, 
-                self.logpr_mean_input, 
-                self.logpr_std_input,
+                self.pr_mean_input, 
+                self.pr_std_input,
                 detach=True
             )
             pr_D_x_t = self._denormalize_and_reverse_log(
                 pr_D_x_t_norm, 
-                self.logpr_mean_output, 
-                self.logpr_std_output,
+                self.pr_mean_output, 
+                self.pr_std_output,
                 detach=False
             )
         else:
             # Linear space: just denormalize
-            pr_x_low = (x_low.detach() * self.logpr_std_input) + self.logpr_mean_input
-            pr_D_x_t = (pr_D_x_t_norm * self.logpr_std_output) + self.logpr_mean_output
+            pr_x_low = (x_low.detach() * self.pr_std_input) + self.pr_mean_input
+            pr_D_x_t = (pr_D_x_t_norm * self.pr_std_output) + self.pr_mean_output
         
         del x_low, pr_D_x_t_norm
         
@@ -298,8 +945,8 @@ class PISFMLossConFIG:
             pr_D_x_t_coarse, 
             pr_x_low,
             mode=self.conservation_loss_mode,
-            mean=self.logpr_mean_input,
-            std=self.logpr_std_input,
+            mean=self.pr_mean_input,
+            std=self.pr_std_input,
         )
         
         del pr_D_x_t_coarse, pr_x_low
@@ -482,12 +1129,12 @@ class PISFMLossConFIG:
 
         # Precipitation conservation loss
         if isinstance(metadata, dict) and 'lowres_conservation_logpr' in metadata:
-            self.logpr_channel_idx = metadata['conservation_logpr_index'][0][0].item()
+            self.pr_channel_idx = metadata['conservation_logpr_index'][0][0].item()
             x_low_original = metadata['lowres_conservation_logpr'].to(D_x_t.device)
             physical_loss_pr = self._compute_physical_loss_pr(x_low_original, D_x_t, lat_hr)*physics_weight
             del x_low_original
         elif isinstance(metadata, dict) and 'lowres_conservation_pr' in metadata:
-            self.logpr_channel_idx = metadata['conservation_pr_index'][0][0].item()
+            self.pr_channel_idx = metadata['conservation_pr_index'][0][0].item()
             x_low_original = metadata['lowres_conservation_pr'].to(D_x_t.device)
             physical_loss_pr = self._compute_physical_loss_pr(x_low_original, D_x_t, lat_hr)*physics_weight
             del x_low_original
