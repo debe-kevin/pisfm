@@ -24,10 +24,11 @@ songunet_checkpoint_level: 0
 # Need dropout and checkpoint_level for UNet only
 
 encoder_loss_type: l2
-# Regularizer for the SFM model [null, l2, l1]
-encoder_loss_weight: 0.25 #0.25 # 0 for 1x1conv and 0.25 for UNet
+# Loss type for the encoder loss for the SFM model [null, l2, l1]
+encoder_loss_weight: 0.25 # 0 for 1x1conv and 0.25 for UNet
 # Regularizer weight for the SFM model [null, float]
-# Loss type for the physical based loss ["relative","absolute","normalized"]. Default is absolute
+conservation_loss_mode: l2
+# Loss type for the physical based loss
 physical_loss_weight: 1.0
 # Physical loss weight (only matters if training.hp.use_config is set to False)
 sigma_min: [0.002, 0.002, 0.002, 0.002, 0.002, 0.002] # for sampling

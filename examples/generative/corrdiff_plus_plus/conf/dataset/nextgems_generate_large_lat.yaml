@@ -15,7 +15,7 @@
 # limitations under the License.
 
 type: nextgems_generate
-data_path: /data/nextgems/NEXTGEMS_train_large.nc
+data_path: /data/nextgems/NEXTGEMS_test_large.nc
 stats_path: /data/nextgems/stats_train_large.json
 input_variables: [
   'tas','uas','vas','pr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
@@ -24,13 +24,10 @@ input_variables: [
   'va850','va700','va500','va300','va200',
   'zg850','zg700','zg500','zg300','zg200',
   'hus850','hus700','hus500',
-  #'hus300','hus200', 
   'air_pressure850',
-  #'air_pressure700','air_pressure500','air_pressure300','air_pressure200', basically constant
   ]
-output_variables: ["uas","vas","tas","pr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres pr
+output_variables: ["uas","vas","tas","pr","hus_sfc","pres_sfc"]
 invariant_variables: ["elev_mean","lsm_mean","latitude"]
-# conservation_variables: ["logpr"] #variables on which are physical residuals are calculated (conservation)
 in_channels: [
   'tas','uas','vas','pr','hus_sfc','pres_sfc','rlds','rlus','rsds','rsus',
   'ta850','ta700','ta500','ta300','ta200',
@@ -38,11 +35,9 @@ in_channels: [
   'va850','va700','va500','va300','va200',
   'zg850','zg700','zg500','zg300','zg200',
   'hus850','hus700','hus500',
-  #'hus300','hus200', 
   'air_pressure850', "elev_mean","lsm_mean","latitude"
-  #'air_pressure700','air_pressure500','air_pressure300','air_pressure200', basically constant
-  ]
-out_channels: ["uas","vas","tas","pr","hus_sfc","pres_sfc"] #["uas","vas","tas","2rootpr","hus_sfc","pres_sfc"] #2rootpr pr_thres
+]
+out_channels: ["uas","vas","tas","pr","hus_sfc","pres_sfc"]
 img_shape_x: 320
 img_shape_y: 320
 add_grid: true

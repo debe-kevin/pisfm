@@ -17,7 +17,7 @@
 hydra:
   job:
     chdir: true
-    name: nextgems_sfm_multi_logpr_pisfm_ConFIG  # choose from ["sfm_encoder", "sfm", "sfm_two_stage"]
+    name: nextgems_pisfm  # change depending on your job
   run:
     dir: ./outputs/${hydra:job.name}
 
@@ -29,14 +29,10 @@ defaults:
   - dataset/nextgems_large_lat
 
   # Model
-  #- model/sfm_encoder
   - model/pi_sfm
-  #- model/sfm_two_stage
 
   # Training
-  #- training/sfm_encoder
   - training/pi_sfm
-  #- training/sfm_two_stage
 
   # Validation (comment out to disable validation)
   - validation/nextgems_large
