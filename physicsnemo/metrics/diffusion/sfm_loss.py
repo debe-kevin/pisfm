@@ -690,11 +690,13 @@ class PISFMLoss:
         divergence_penalty: bool = False,
         sigma_min: Union[List[float], float] = 0.002,
         sigma_data: float = 0.5,
+        physics_downweight: bool = False,
         # NEW PARAMETERS:
         use_log_precipitation: bool = True,
-        conservation_loss_mode: str = "log",  # 'log', 'symmetric', 'relative', 'l2'
+        conservation_loss_mode: str = "l2",  # 'log', 'symmetric', 'relative', 'l2'
     ):
         self.use_log_precipitation = use_log_precipitation
+        self.physics_downweight = physics_downweight
         self.encoder_loss_type = encoder_loss_type
         # self.encoder_loss_weight = encoder_loss_weight
         # self.physical_loss_weight = physical_loss_weight
@@ -1113,7 +1115,10 @@ class PISFMLoss:
             encoder_loss = torch.zeros_like(sfm_loss)
         
         # The higher sampled_sigma the less physics conservation is penalized
-        physics_weight = (1 - sampled_sigma.squeeze() / sigma_max)
+        if self.physics_downweight:
+            physics_weight = (1 - sampled_sigma.squeeze() / sigma_max)
+        else:
+            physics_weight = 1.
         # Get latitude from metadata
         lat_hr = None
         if isinstance(metadata, dict) and 'lat_hr' in metadata:

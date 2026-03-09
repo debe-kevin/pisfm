@@ -16,11 +16,11 @@
 # Hyperparameters
 
 hp:
-    training_duration: 2000000
+    training_duration: 6000000
     # Training duration based on the number of processed samples
     use_config: true
     #Enables ConFIG (gradient surgery) with True, if False standard gradient calculation is used
-    physical_loss_warmup: 0
+    physical_loss_warmup: 200000
     # Enables physical loss if training step >= physical_loss_warmup
     total_batch_size: 256 #256 #no config 256 / config 1node 32
     # Total batch size

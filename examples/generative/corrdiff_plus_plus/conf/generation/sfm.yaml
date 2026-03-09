@@ -21,7 +21,7 @@ seed_batch_size: 1
 inference_mode: sfm
   # Choose between "sfm", "sfm_encoder" or "sfm_two_stage"
 learnable_sigma: True
-  # whether the model uses a learnable sigma
+# whether the model uses a learnable sigma
 # gridtype: "sinusoidal"
 
 sampler:
